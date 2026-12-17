@@ -16,8 +16,10 @@ internal static class AppIcons
     private static readonly Color Paper = Color.FromArgb(0xFA, 0xFA, 0xFB);
     private static readonly Color Clip = Color.FromArgb(0x00, 0x5A, 0x9E);
 
+    private static readonly Lazy<Icon> LazyOverlay = new(() => LoadIcon("app-flash.ico", isBase: false));
+
     public static Icon Base { get; } = LoadIcon("app.ico", isBase: true);
-    public static Icon Overlay { get; } = LoadIcon("app-flash.ico", isBase: false);
+    public static Icon Overlay => LazyOverlay.Value;
 
     private static Icon LoadIcon(string assetName, bool isBase)
     {

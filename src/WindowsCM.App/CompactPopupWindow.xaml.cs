@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+using System.Collections.ObjectModel;
 using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Controls;
@@ -39,6 +40,16 @@ public partial class CompactPopupWindow : Window
         public int Y;
     }
 
+    private static readonly System.Windows.Media.Brush IncognitoFallbackBrush = FreezeBrush(0x7C, 0x3A, 0xED);
+    private static readonly System.Windows.Media.Brush IncognitoFallbackBorderBrush = FreezeBrush(0x93, 0x33, 0xEA);
+
+    private static SolidColorBrush FreezeBrush(byte r, byte g, byte b)
+    {
+        var brush = new SolidColorBrush(System.Windows.Media.Color.FromRgb(r, g, b));
+        brush.Freeze();
+        return brush;
+    }
+
     private readonly PopupViewModel _model;
     private readonly App _app;
     private bool _isActivating;
@@ -46,6 +57,11 @@ public partial class CompactPopupWindow : Window
     private readonly System.Windows.Threading.DispatcherTimer _searchTimer;
     private readonly SmoothWheelScroller _scroller;
     private int _opens;
+    private DialogOrientation? _appliedOrientation;
+    private ResourceDictionary? _appliedThemeDict;
+    private ObservableCollection<ClipboardItem> _boundItems = [];
+    private ScrollViewer? _cachedScrollViewer;
+    private long _lastRelativeTimeTick;
     // Card width + right margin (CompactHorizontalCardItemStyle).
     private const double HorizontalCardPitch = 208;
 
@@ -54,7 +70,7 @@ public partial class CompactPopupWindow : Window
         _model = model;
         _app = app;
         InitializeComponent();
-        ItemsList.ItemsSource = _model.VisibleItems;
+        ItemsList.ItemsSource = _boundItems;
         // File facts, thumbnails and favicons land from background work:
         // only the cards they belong to are updated.
         _ = new CardRefreshQueue(this, ItemsList);
@@ -85,9 +101,10 @@ public partial class CompactPopupWindow : Window
         using var stage = activity.Enter("compact.show");
         var timeline = new PhaseTimeline();
         EndWarmUp();
+        var orientationChanged = false;
         using (timeline.Measure("orientation", activity))
         {
-            ApplyLayoutOrientation(_app.Settings.Dialog.CompactOrientation);
+            orientationChanged = ApplyLayoutOrientation(_app.Settings.Dialog.CompactOrientation);
         }
         using (timeline.Measure("model", activity))
         {
@@ -97,15 +114,15 @@ public partial class CompactPopupWindow : Window
             }
             _model.Show(incognito);
         }
+        var itemsChanged = false;
         using (timeline.Measure("view", activity))
         {
-            SearchBox.Text = _model.SearchText;
+            if (SearchBox.Text != _model.SearchText)
+            {
+                SearchBox.Text = _model.SearchText;
+            }
             UpdateSearchVisuals();
-            RefreshView();
-        }
-        using (timeline.Measure("link-previews", activity))
-        {
-            _app.EnsureLinkPreviewsForRecentItems();
+            itemsChanged = RefreshViewCore();
         }
         using (timeline.Measure("place", activity))
         {
@@ -114,7 +131,10 @@ public partial class CompactPopupWindow : Window
         }
         using (timeline.Measure("layout", activity))
         {
-            UpdateLayout();
+            if (!_warmedUp || orientationChanged || itemsChanged || !IsRecentAtStart())
+            {
+                UpdateLayout();
+            }
         }
         using (timeline.Measure("show", activity))
         {
@@ -136,6 +156,17 @@ public partial class CompactPopupWindow : Window
                 ItemsList.SelectedIndex = _model.SelectedIndex >= 0 ? _model.SelectedIndex : 0;
             }
         }
+        var nowTick = Environment.TickCount64;
+        var staleTimes = !itemsChanged && _lastRelativeTimeTick != 0 && nowTick - _lastRelativeTimeTick >= 60_000;
+        _lastRelativeTimeTick = nowTick;
+        Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Background, () =>
+        {
+            if (IsVisible && staleTimes)
+            {
+                CardRefreshQueue.RefreshRealized(ItemsList, _ => true);
+            }
+            _app.EnsureLinkPreviewsForRecentItems();
+        });
         _app.ReportPopupOpen("compact", ++_opens, timeline, _warmedUp);
     }
 
@@ -144,8 +175,8 @@ public partial class CompactPopupWindow : Window
     // and the search box's first focus — ~0.4-0.6 s after every reboot, on
     // the first Ctrl+Shift+V. Here the window is shown off-screen and fully
     // transparent, never activated (ShowActivated is False and focus is only
-    // logical), with one sample card of each kind. The samples touch no
-    // network: the link has no favicon domain and no remote image.
+    // logical), with one sample card of each kind, then populated with the
+    // real history so the first open realizes zero new cards.
     private bool _warmingUp;
     private bool _warmedUp;
     private (double Left, double Top, double Opacity)? _beforeWarmUp;
@@ -176,7 +207,19 @@ public partial class CompactPopupWindow : Window
             // Loaded handlers, the first render pass and the deferred work
             // of a new window run here, between the warm-up steps.
             await Dispatcher.InvokeAsync(() => { }, System.Windows.Threading.DispatcherPriority.ContextIdle);
-            await Dispatcher.InvokeAsync(() => { }, System.Windows.Threading.DispatcherPriority.ApplicationIdle);
+            if (_warmingUp)
+            {
+                using (UiActivity.Shared.Enter("compact.warm-up.real"))
+                {
+                    // Warm WinForms.Screen static metadata off the user's click path.
+                    _ = System.Windows.Forms.Screen.PrimaryScreen;
+                    SyncItemsFromHistory(_model.VisibleItems);
+                    ApplyScrollbarPosition();
+                    ResetScrollToInitial();
+                    UpdateLayout();
+                }
+                await Dispatcher.InvokeAsync(() => { }, System.Windows.Threading.DispatcherPriority.ApplicationIdle);
+            }
         }
         finally
         {
@@ -184,12 +227,36 @@ public partial class CompactPopupWindow : Window
             {
                 // Not claimed by a real open meanwhile.
                 base.Hide();
-                ItemsList.ItemsSource = _model.VisibleItems;
                 RestoreAfterWarmUp();
             }
             _warmingUp = false;
             _warmedUp = true;
+            _lastRelativeTimeTick = Environment.TickCount64;
         }
+    }
+
+    internal void SyncHiddenFromStore(IReadOnlyList<ClipboardItem> orderedPersistent)
+    {
+        if (IsVisible || _warmingUp || !_warmedUp || _app.IsIncognito || !string.IsNullOrEmpty(_model.SearchText)
+            || _model.PinsOnly || _model.TypeFilter.HasValue || !string.IsNullOrEmpty(_model.TagFilter))
+        {
+            return;
+        }
+        SyncItemsFromHistory(orderedPersistent);
+    }
+
+    private void SyncItemsFromHistory(IReadOnlyList<ClipboardItem> ordered)
+    {
+        var orderedForPopup = ItemOrderingPolicy.OrderItems(ordered, IsRecentAtStart());
+        ObservableListSync.Sync(ItemsList, ref _boundItems, orderedForPopup);
+    }
+
+    private bool IsRecentAtStart()
+    {
+        var orientation = _app.Settings.Dialog.CompactOrientation;
+        return orientation == DialogOrientation.Vertical
+            ? _app.Settings.Dialog.CompactVerticalOrder == VerticalItemOrder.RecentOnTop
+            : _app.Settings.Dialog.CompactHorizontalOrder == HorizontalItemOrder.RecentOnLeft;
     }
 
     // A real open during the warm-up takes the window over as it is.
@@ -214,7 +281,7 @@ public partial class CompactPopupWindow : Window
         }
     }
 
-    private static ClipboardItem[] WarmUpSamples()
+    internal static ClipboardItem[] WarmUpSamples()
     {
         var now = DateTime.UtcNow;
         var missingImage = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "WindowsCM-warm-up-missing.png");
@@ -233,8 +300,15 @@ public partial class CompactPopupWindow : Window
         ];
     }
 
-    public void ApplyLayoutOrientation(DialogOrientation orientation)
+    public bool ApplyLayoutOrientation(DialogOrientation orientation)
     {
+        if (_appliedOrientation == orientation)
+        {
+            return false;
+        }
+        _appliedOrientation = orientation;
+        _cachedScrollViewer = null;
+
         if (orientation == DialogOrientation.Horizontal)
         {
             Width = 540;
@@ -269,12 +343,14 @@ public partial class CompactPopupWindow : Window
         }
 
         ApplyScrollbarPosition();
+        return true;
     }
 
     public void ApplyScrollbarPosition()
     {
+        var root = (DependencyObject?)_cachedScrollViewer ?? ItemsList;
         ScrollbarPositionHelper.ApplyPositions(
-            ItemsList,
+            root,
             _app.Settings.Dialog.VerticalScrollbarPosition,
             _app.Settings.Dialog.HorizontalScrollbarPosition);
     }
@@ -343,18 +419,16 @@ public partial class CompactPopupWindow : Window
     public void ResetScrollToInitial()
     {
         _scroller.Stop();
-        var scrollViewer = FindVisualChild<ScrollViewer>(ItemsList);
+        var scrollViewer = _cachedScrollViewer ??= FindVisualChild<ScrollViewer>(ItemsList);
         if (scrollViewer != null)
         {
             var orientation = _app.Settings.Dialog.CompactOrientation;
-            var recentAtStart = orientation == DialogOrientation.Vertical
-                ? _app.Settings.Dialog.CompactVerticalOrder == VerticalItemOrder.RecentOnTop
-                : _app.Settings.Dialog.CompactHorizontalOrder == HorizontalItemOrder.RecentOnLeft;
+            var recentAtStart = IsRecentAtStart();
 
             if (recentAtStart)
             {
-                scrollViewer.ScrollToHorizontalOffset(0);
-                scrollViewer.ScrollToVerticalOffset(0);
+                if (scrollViewer.HorizontalOffset != 0) scrollViewer.ScrollToHorizontalOffset(0);
+                if (scrollViewer.VerticalOffset != 0) scrollViewer.ScrollToVerticalOffset(0);
             }
             else
             {
@@ -383,26 +457,24 @@ public partial class CompactPopupWindow : Window
         return null;
     }
 
-    public void RefreshView()
-    {
-        var orientation = _app.Settings.Dialog.CompactOrientation;
-        var recentAtStart = orientation == DialogOrientation.Vertical
-            ? _app.Settings.Dialog.CompactVerticalOrder == VerticalItemOrder.RecentOnTop
-            : _app.Settings.Dialog.CompactHorizontalOrder == HorizontalItemOrder.RecentOnLeft;
-        _model.SetItemOrdering(recentAtStart);
+    public void RefreshView() => RefreshViewCore();
 
-        ItemsList.ItemsSource = null;
-        ItemsList.ItemsSource = _model.VisibleItems;
+    private bool RefreshViewCore()
+    {
+        _model.SetItemOrdering(IsRecentAtStart());
+
+        var changed = ObservableListSync.Sync(ItemsList, ref _boundItems, _model.VisibleItems);
         if (ItemsList.Items.Count > 0 && ItemsList.SelectedIndex < 0)
         {
             ItemsList.SelectedIndex = _model.SelectedIndex >= 0 ? _model.SelectedIndex : 0;
         }
-        if (_model.SelectedItem is not null)
+        if (_model.SelectedItem is not null && changed)
         {
             ItemsList.ScrollIntoView(_model.SelectedItem);
         }
         UpdateIncognitoIndicator();
         ApplyScrollbarPosition();
+        return changed;
     }
 
     private void PlaceNearCursor()
@@ -446,10 +518,15 @@ public partial class CompactPopupWindow : Window
     private ColorScheme _currentScheme = ColorScheme.Dark;
     public ColorScheme CurrentScheme => _currentScheme;
 
-    public void ApplyTheme(ColorScheme scheme)
+    public void ApplyTheme(ColorScheme scheme, ResourceDictionary? sharedDict = null)
     {
+        var themeDict = sharedDict ?? PopupThemeBrushes.CreateThemeDictionary(scheme, _app.Settings.ItemColors);
+        if (_currentScheme == scheme && ReferenceEquals(_appliedThemeDict, themeDict) && Resources.MergedDictionaries.Count == 1)
+        {
+            return;
+        }
         _currentScheme = scheme;
-        var themeDict = PopupThemeBrushes.CreateThemeDictionary(scheme, _app.Settings.ItemColors);
+        _appliedThemeDict = themeDict;
         Resources.MergedDictionaries.Clear();
         Resources.MergedDictionaries.Add(themeDict);
         UpdateIncognitoIndicator();
@@ -465,10 +542,10 @@ public partial class CompactPopupWindow : Window
         if (isIncognito)
         {
             IncognitoButton.Background = TryFindResource("IncognitoActiveButtonBrush") as System.Windows.Media.Brush
-                ?? new SolidColorBrush(System.Windows.Media.Color.FromRgb(0x7C, 0x3A, 0xED));
+                ?? IncognitoFallbackBrush;
             IncognitoButton.Foreground = System.Windows.Media.Brushes.White;
             IncognitoButton.BorderBrush = TryFindResource("IncognitoActiveButtonBorderBrush") as System.Windows.Media.Brush
-                ?? new SolidColorBrush(System.Windows.Media.Color.FromRgb(0x93, 0x33, 0xEA));
+                ?? IncognitoFallbackBorderBrush;
             IncognitoButton.ToolTip = WindowsCM.Core.Localization.LocalizationManager.Strings.CompactIncognitoTooltipActive;
 
             if (IncognitoBanner is not null)
@@ -960,6 +1037,7 @@ public partial class CompactPopupWindow : Window
     {
         UpdateIncognitoIndicator();
         RefreshView();
+        CardRefreshQueue.RefreshRealized(ItemsList, _ => true);
     }
 
     private int? RowIndexAt(DependencyObject? source)

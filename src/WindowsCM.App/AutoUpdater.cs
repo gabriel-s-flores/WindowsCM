@@ -33,7 +33,22 @@ internal sealed class AutoUpdater(App app) : IDisposable
         if (File.Exists(Path.Combine(AppContext.BaseDirectory, "WindowsCM.dll"))) return;
         _timer.Tick += Tick;
         _timer.Start();
-        _ = CheckAsync();
+        // Delay the initial update check so DNS/TLS initialization does not
+        // compete with logon startup and popup warm-up.
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.Delay(TimeSpan.FromSeconds(8), _stop.Token).ConfigureAwait(false);
+                if (System.Windows.Application.Current?.Dispatcher is { } dispatcher)
+                {
+                    _ = dispatcher.BeginInvoke(new Action(() => _ = CheckAsync()));
+                }
+            }
+            catch (OperationCanceledException)
+            {
+            }
+        });
     }
 
     private void Tick(object? sender, EventArgs e) => _ = CheckAsync();

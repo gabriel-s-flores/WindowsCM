@@ -78,7 +78,13 @@ internal static class Perf
                             }
                             await FirstShow(app, () => compact.ShowAtCursor(false), compact.Hide, compact);
                             break;
-                        case "firstshow-large": await FirstShow(app, () => large!.ShowAtCursor(false), large!.Hide, large!); break;
+                        case "firstshow-large":
+                            if (options.Contains("warm"))
+                            {
+                                await WarmUpWindow(large!);
+                            }
+                            await FirstShow(app, () => large!.ShowAtCursor(false), large!.Hide, large!);
+                            break;
                         case "card-updates": await CardUpdates(app, settings, large!, compact); break;
                         case "wheel": await Wheel(app, settings, large!, compact); break;
                         case "frames": await Frames(app, settings, large!, compact); break;
@@ -112,13 +118,15 @@ internal static class Perf
     private static Task Idle(Dispatcher d, DispatcherPriority p) => d.InvokeAsync(() => { }, p).Task;
 
     // The production warm-up, as App runs it once startup is idle.
-    private static async Task WarmUp(App app, CompactPopupWindow compact)
+    private static Task WarmUp(App app, CompactPopupWindow compact) => WarmUpWindow(compact);
+
+    private static async Task WarmUpWindow(Window window)
     {
-        var method = typeof(CompactPopupWindow).GetMethod("WarmUpAsync", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public)
-            ?? throw new InvalidOperationException("This build has no compact popup warm-up.");
+        var method = window.GetType().GetMethod("WarmUpAsync", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public)
+            ?? throw new InvalidOperationException($"Window {window.GetType().Name} has no WarmUpAsync.");
         var t = Stopwatch.GetTimestamp();
-        await (Task)method.Invoke(compact, null)!;
-        Console.WriteLine($"  warm-up: {Ms(t):F0} ms wall clock (spread over idle dispatcher frames)");
+        await (Task)method.Invoke(window, null)!;
+        Console.WriteLine($"  warm-up ({window.GetType().Name}): {Ms(t):F0} ms wall clock (spread over idle dispatcher frames)");
         await Task.Delay(1500);
     }
 

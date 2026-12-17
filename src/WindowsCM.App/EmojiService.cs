@@ -22,12 +22,29 @@ public static class EmojiService
     // Bounded (it grew by every distinct emoji text ever copied), and a
     // failed render is remembered too instead of retried on every scroll.
     private static readonly LruCache<string, ImageSource?> Cache = new(64, StringComparer.Ordinal);
+    private static readonly ConcurrentDictionary<string, byte> InFlight = new(StringComparer.Ordinal);
     private static readonly object RenderLock = new();
 
     // The tile shows a couple of lines of emoji at most: laying out a whole
     // all-emoji paste (thousands of glyphs) cost time for nothing.
     private const int MaxRenderedEmojis = 24;
 
+    // Raised on a worker thread with the trimmed emoji text when its frozen
+    // bitmap is ready: CardRefreshQueue refreshes only matching Character cards.
+    public static event Action<string>? EmojiUpdated;
+
+    public static bool HasCachedThumbnail(string? rawText)
+    {
+        if (string.IsNullOrWhiteSpace(rawText))
+        {
+            return false;
+        }
+        return Cache.TryGet(rawText.Trim(), out var cached) && cached is not null;
+    }
+
+    // UI-thread lookup: never blocks on Direct2D/DirectWrite factory setup or
+    // font loading (which can stall on cold boot or after long idle). A miss
+    // renders off-thread into a frozen BitmapSource and raises EmojiUpdated.
     public static ImageSource? GetEmojiThumbnail(string? rawText)
     {
         if (string.IsNullOrWhiteSpace(rawText))
@@ -45,16 +62,63 @@ public static class EmojiService
             return null;
         }
 
+        QueueRender(text);
+        return null;
+    }
+
+    // Pre-renders emoji items on a background thread (e.g. startup warm-up)
+    // so the first popup open displays them immediately with zero UI blocking.
+    public static void Prewarm(IEnumerable<string> rawTexts)
+    {
+        foreach (var raw in rawTexts)
+        {
+            if (string.IsNullOrWhiteSpace(raw))
+            {
+                continue;
+            }
+            var text = raw.Trim();
+            if (Cache.TryGet(text, out _) || !EmojiDetector.IsAllEmojis(text))
+            {
+                continue;
+            }
+            RenderAndCache(text, notify: false);
+        }
+    }
+
+    private static void QueueRender(string text)
+    {
+        if (!InFlight.TryAdd(text, 0))
+        {
+            return;
+        }
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                RenderAndCache(text, notify: true);
+            }
+            finally
+            {
+                InFlight.TryRemove(text, out _);
+            }
+        });
+    }
+
+    private static void RenderAndCache(string text, bool notify)
+    {
+        ImageSource? rendered;
         lock (RenderLock)
         {
-            if (Cache.TryGet(text, out cached))
+            if (Cache.TryGet(text, out _))
             {
-                return cached;
+                return;
             }
-
-            var rendered = RenderColorEmoji(FirstTextElements(text, MaxRenderedEmojis));
+            rendered = RenderColorEmoji(FirstTextElements(text, MaxRenderedEmojis));
             Cache.Set(text, rendered);
-            return rendered;
+        }
+        if (notify && rendered is not null)
+        {
+            EmojiUpdated?.Invoke(text);
         }
     }
 
