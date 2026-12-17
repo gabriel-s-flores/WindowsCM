@@ -96,6 +96,18 @@ public static class FileIconService
         return iconSource;
     }
 
+    public static void PrewarmExtensions(IEnumerable<string> paths)
+    {
+        foreach (var path in paths)
+        {
+            if (string.IsNullOrWhiteSpace(path))
+            {
+                continue;
+            }
+            _ = GetExtensionIcon(path, isLarge: true);
+        }
+    }
+
     private static ImageSource? ExtractIcon(string path, string ext, bool isDir, bool isLarge)
     {
         var flags = SHGFI_ICON | (isLarge ? SHGFI_LARGEICON : SHGFI_SMALLICON);

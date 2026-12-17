@@ -29,6 +29,10 @@ internal sealed class TrayManager : IDisposable, ICopyNotifier, IIconFlasher
     private ToolStripMenuItem? _compactMenuItem;
     private ToolStripMenuItem? _autoPasteItem;
     private readonly Func<bool>? _isAutoPaste;
+    private readonly Action<bool>? _setAutoPaste;
+    private readonly Action? _onOpenCompact;
+    private readonly ContextMenuStrip _menu;
+    private bool _menuPopulated;
 
     public TrayManager(TrayController controller, IIncognitoToggle incognito, Dispatcher dispatcher,
         Action? onOpenCompact = null, Func<bool>? isAutoPaste = null, Action<bool>? setAutoPaste = null)
@@ -37,6 +41,8 @@ internal sealed class TrayManager : IDisposable, ICopyNotifier, IIconFlasher
         _incognito = incognito;
         _dispatcher = dispatcher;
         _isAutoPaste = isAutoPaste;
+        _setAutoPaste = setAutoPaste;
+        _onOpenCompact = onOpenCompact;
 
         _icon = new NotifyIcon
         {
@@ -46,14 +52,37 @@ internal sealed class TrayManager : IDisposable, ICopyNotifier, IIconFlasher
         };
         _icon.MouseClick += OnMouseClick;
 
-        var menu = new ContextMenuStrip();
+        // Populate menu items lazily on first right-click so startup avoids
+        // WinForms ToolStrip font/layout initialization until actually needed.
+        _menu = new ContextMenuStrip();
+        _menu.Opening += (_, _) =>
+        {
+            EnsureMenuPopulated();
+            SyncMenuState();
+        };
+        _icon.ContextMenuStrip = _menu;
+
+        _flashTimer = new DispatcherTimer(DispatcherPriority.Normal, dispatcher)
+        {
+            Interval = TimeSpan.FromMilliseconds(CopyFeedbackService.FlashIntervalMs),
+        };
+        _flashTimer.Tick += (_, _) => OnFlashTick();
+    }
+
+    private void EnsureMenuPopulated()
+    {
+        if (_menuPopulated)
+        {
+            return;
+        }
+        _menuPopulated = true;
         foreach (var item in TrayMenu.All)
         {
             var captured = item;
             var entry = new ToolStripMenuItem(TrayMenu.LabelFor(item));
             entry.Click += (_, _) => _controller.OnMenu(captured);
             _menuItems[item] = entry;
-            menu.Items.Add(entry);
+            _menu.Items.Add(entry);
 
             if (item == TrayMenuItem.Incognito)
             {
@@ -61,46 +90,40 @@ internal sealed class TrayManager : IDisposable, ICopyNotifier, IIconFlasher
 
                 // Checkable next to the other mode toggle: picks paste into
                 // the previously focused field (default) or only copy.
-                if (isAutoPaste is not null && setAutoPaste is not null)
+                if (_isAutoPaste is not null && _setAutoPaste is not null)
                 {
                     _autoPasteItem = new ToolStripMenuItem(WindowsCM.Core.Localization.LocalizationManager.Strings.TrayAutoPaste)
                     {
                         CheckOnClick = false,
-                        Checked = isAutoPaste(),
+                        Checked = _isAutoPaste(),
                     };
-                    _autoPasteItem.Click += (_, _) => _dispatcher.Invoke(() => setAutoPaste(!isAutoPaste()));
-                    menu.Items.Add(_autoPasteItem);
+                    _autoPasteItem.Click += (_, _) => _dispatcher.Invoke(() => _setAutoPaste(!_isAutoPaste()));
+                    _menu.Items.Add(_autoPasteItem);
                 }
             }
 
-            if (item == TrayMenuItem.Open && onOpenCompact is not null)
+            if (item == TrayMenuItem.Open && _onOpenCompact is not null)
             {
                 _compactMenuItem = new ToolStripMenuItem(WindowsCM.Core.Localization.LocalizationManager.Strings.TrayCompactMenu);
-                _compactMenuItem.Click += (_, _) => _dispatcher.Invoke(onOpenCompact);
-                menu.Items.Add(_compactMenuItem);
+                _compactMenuItem.Click += (_, _) => _dispatcher.Invoke(_onOpenCompact);
+                _menu.Items.Add(_compactMenuItem);
             }
         }
-        menu.Opening += (_, _) =>
-        {
-            if (_autoPasteItem is not null && _isAutoPaste is not null)
-            {
-                _autoPasteItem.Checked = _isAutoPaste();
-            }
-            if (_incognitoItem is not null)
-            {
-                _incognitoItem.Checked = _incognito.IsIncognito;
-                _incognitoItem.Text = _incognito.IsIncognito
-                    ? WindowsCM.Core.Localization.LocalizationManager.Strings.TrayIncognitoActive
-                    : WindowsCM.Core.Localization.LocalizationManager.Strings.TrayIncognito;
-            }
-        };
-        _icon.ContextMenuStrip = menu;
+    }
 
-        _flashTimer = new DispatcherTimer(DispatcherPriority.Normal, dispatcher)
+    private void SyncMenuState()
+    {
+        if (_autoPasteItem is not null && _isAutoPaste is not null)
         {
-            Interval = TimeSpan.FromMilliseconds(CopyFeedbackService.FlashIntervalMs),
-        };
-        _flashTimer.Tick += (_, _) => OnFlashTick();
+            _autoPasteItem.Checked = _isAutoPaste();
+        }
+        if (_incognitoItem is not null)
+        {
+            _incognitoItem.Checked = _incognito.IsIncognito;
+            _incognitoItem.Text = _incognito.IsIncognito
+                ? WindowsCM.Core.Localization.LocalizationManager.Strings.TrayIncognitoActive
+                : WindowsCM.Core.Localization.LocalizationManager.Strings.TrayIncognito;
+        }
     }
 
     private void OnMouseClick(object? sender, MouseEventArgs e)

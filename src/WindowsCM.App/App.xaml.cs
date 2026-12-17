@@ -35,6 +35,7 @@ public partial class App : System.Windows.Application
     private AppSettings _settings = AppSettings.Default();
     private string _settingsPath = AppFolders.SettingsPath();
     private ResourceDictionary? _localizationDict;
+    private ResourceDictionary? _themeDict;
     private LockedHistoryStore? _store;
     private CaptureService? _capture;
     private CaptureOptions? _captureOptions;
@@ -66,6 +67,7 @@ public partial class App : System.Windows.Application
     private readonly UnhandledErrorPolicy _errorPolicy = new();
     private System.Windows.Threading.DispatcherTimer? _viewRefreshTimer;
     private System.Windows.Threading.DispatcherTimer? _liveSettingsTimer;
+    private System.Windows.Threading.DispatcherTimer? _hiddenSyncTimer;
     private Win32ForegroundTracker? _foregroundTracker;
     private ColorScheme _lastSystemScheme = ColorScheme.Dark;
     private ColorScheme _effectiveScheme = ColorScheme.Dark;
@@ -282,30 +284,62 @@ public partial class App : System.Windows.Application
     }
 
     // Startup work that does not have to happen before the tray icon and
-    // the hotkey exist: housekeeping on a worker thread, then the compact
-    // popup's warm-up once the UI is idle.
+    // the hotkey exist: warm caches + pre-decode visible assets immediately on
+    // a worker thread, warm up BOTH popups on idle UI frames, and defer heavy
+    // %TEMP%/orphan disk sweeps until after boot I/O has settled.
     private void ScheduleIdleStartupWork()
     {
         var startedUtc = DateTime.UtcNow;
-        _ = Task.Run(() => RunStartupHousekeeping(startedUtc));
+        _ = Task.Run(() => PrewarmHistoryAssets());
+        _ = Task.Run(async () =>
+        {
+            await Task.Delay(TimeSpan.FromSeconds(10)).ConfigureAwait(false);
+            RunStartupHousekeeping(startedUtc);
+        });
+
+        // Keep both popups responsive after long idle / system sleep:
+        // PowerModes.Resume fires when Windows wakes from Sleep or Hibernate.
+        Microsoft.Win32.PowerModeChangedEventHandler powerHandler = (_, args) =>
+        {
+            if (args.Mode == Microsoft.Win32.PowerModes.Resume)
+            {
+                _ = Task.Run(async () =>
+                {
+                    await Task.Delay(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+                    PrewarmHistoryAssets();
+                });
+            }
+        };
+        Microsoft.Win32.SystemEvents.PowerModeChanged += powerHandler;
+        _disposables.Add(new DisposableAction(() => Microsoft.Win32.SystemEvents.PowerModeChanged -= powerHandler));
+
         var warmUp = new System.Windows.Threading.DispatcherTimer(
             System.Windows.Threading.DispatcherPriority.ApplicationIdle, Dispatcher)
         {
-            Interval = TimeSpan.FromSeconds(2),
+            Interval = TimeSpan.FromMilliseconds(250),
         };
         warmUp.Tick += async (_, _) =>
         {
             warmUp.Stop();
-            if (_compactPopup is null)
-            {
-                return;
-            }
-            var watch = System.Diagnostics.Stopwatch.StartNew();
             try
             {
-                await _compactPopup.WarmUpAsync().ConfigureAwait(true);
+                if (_compactPopup is not null)
+                {
+                    var watch = System.Diagnostics.Stopwatch.StartNew();
+                    await _compactPopup.WarmUpAsync().ConfigureAwait(true);
+                    _timingLog.Note("warm-up", string.Format(System.Globalization.CultureInfo.InvariantCulture,
+                        "compact popup {0:0} ms; {1}", watch.Elapsed.TotalMilliseconds, DescribeAges()));
+                }
+
+                // Yield between the two popups so any user input or hotkey
+                // runs with zero contention.
+                await Dispatcher.InvokeAsync(() => { }, System.Windows.Threading.DispatcherPriority.ApplicationIdle);
+
+                var largeWatch = System.Diagnostics.Stopwatch.StartNew();
+                var large = EnsureLargePopup();
+                await large.WarmUpAsync().ConfigureAwait(true);
                 _timingLog.Note("warm-up", string.Format(System.Globalization.CultureInfo.InvariantCulture,
-                    "compact popup {0:0} ms; {1}", watch.Elapsed.TotalMilliseconds, DescribeAges()));
+                    "large popup {0:0} ms; {1}", largeWatch.Elapsed.TotalMilliseconds, DescribeAges()));
             }
             catch (Exception ex)
             {
@@ -315,9 +349,74 @@ public partial class App : System.Windows.Application
         warmUp.Start();
     }
 
-    // Rotation and orphan sweeps (spec Janitor/history limits). They ran on
-    // the UI thread before the tray icon existed, with two full history
-    // queries. Housekeeping: a disk error here must never reach the user.
+    // Populates the SQLite in-memory snapshot cache and pre-decodes visible
+    // card assets (image thumbnails, link banners, disk favicons, color emojis,
+    // and file facts/icons) off the UI thread so the first open is instant.
+    private void PrewarmHistoryAssets()
+    {
+        if (_store is null)
+        {
+            return;
+        }
+        try
+        {
+            var all = _store.Search("");
+            var imagePaths = new List<string>();
+            var linkBannerPaths = new List<string>();
+            var linkUrls = new List<string>();
+            var emojiTexts = new List<string>();
+            var filePaths = new List<string>();
+
+            var limit = Math.Min(all.Count, 48);
+            for (var i = 0; i < limit; i++)
+            {
+                var item = all[i];
+                switch (item.Kind)
+                {
+                    case ItemKind.Image when imagePaths.Count < 24:
+                        if (ItemDisplayFormatter.TryGetLocalImagePath(item) is { } imgPath)
+                        {
+                            imagePaths.Add(imgPath);
+                        }
+                        break;
+                    case ItemKind.Link when linkUrls.Count < 24:
+                        linkUrls.Add(item.Content);
+                        if (LinkPreviewImages.LocalPath(item) is { } bannerPath)
+                        {
+                            linkBannerPaths.Add(bannerPath);
+                        }
+                        break;
+                    case ItemKind.Character when emojiTexts.Count < 12:
+                        emojiTexts.Add(item.Content);
+                        break;
+                    case ItemKind.File or ItemKind.Files when filePaths.Count < 16:
+                        var first = TextPreview.FirstNonEmptySegment(item.Content);
+                        if (!string.IsNullOrWhiteSpace(first))
+                        {
+                            filePaths.Add(first);
+                        }
+                        break;
+                }
+            }
+
+            ImageThumbnailCache.Prewarm(imagePaths);
+            foreach (var banner in linkBannerPaths)
+            {
+                _ = ImageThumbnailCache.GetOrQueue(banner, banner: true);
+            }
+            FaviconService.PrewarmFromDisk(linkUrls);
+            EmojiService.Prewarm(emojiTexts);
+            CardFileFacts.Prewarm(filePaths);
+        }
+        catch (Exception ex)
+        {
+            LogError("asset-prewarm", ex);
+        }
+    }
+
+    // Rotation and orphan sweeps (spec Janitor/history limits). Runs after
+    // startup and popup warm-up have settled so scanning %TEMP% (which can
+    // take seconds right after boot) never delays the first popup open.
     private void RunStartupHousekeeping(DateTime startedUtc)
     {
         if (_store is null || _capture is null)
@@ -341,12 +440,6 @@ public partial class App : System.Windows.Application
             using (timeline.Measure("incognito-sweep"))
             {
                 EphemeralImageAssetStore.SweepStaleSessions(TimeSpan.FromDays(1));
-            }
-            // Only the first screenful: a full prewarm would hold every
-            // thumbnail in memory even if the popup is never opened.
-            using (timeline.Measure("thumbnail-prewarm"))
-            {
-                PrewarmImageThumbnails(_store.Search("", kind: ItemKind.Image).Take(24));
             }
         }
         catch (Exception ex)
@@ -377,8 +470,9 @@ public partial class App : System.Windows.Application
         }
     }
 
-    // The large window, built on its first use: the compact popup is the
-    // daily one, and building both at startup cost ~0.3 s of UI time.
+    // The large window, built during idle warm-up (or on first use if opened
+    // before warm-up runs). Shares the frozen theme dictionary to avoid
+    // rebuilding 90 brushes twice.
     internal PopupWindow EnsureLargePopup()
     {
         if (_popup is not null)
@@ -387,11 +481,26 @@ public partial class App : System.Windows.Application
         }
         using var stage = Activity.Enter("large.create");
         var watch = System.Diagnostics.Stopwatch.StartNew();
-        _popup = new PopupWindow(_popupModel ?? throw new InvalidOperationException("Services not built."), this);
-        _popup.ApplyTheme(_effectiveScheme);
+        _popup = new PopupWindow(
+            _popupModel ?? throw new InvalidOperationException("Services not built."),
+            this,
+            _effectiveScheme,
+            _themeDict);
         _timingLog.Note("popup-create", string.Format(System.Globalization.CultureInfo.InvariantCulture,
             "large popup built in {0:0} ms; {1}", watch.Elapsed.TotalMilliseconds, DescribeAges()));
         return _popup;
+    }
+
+    private sealed class DisposableAction(Action dispose) : IDisposable
+    {
+        private int _disposed;
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) == 0)
+            {
+                dispose();
+            }
+        }
     }
 
     // One log line per first open of each popup, and per slow open after:
@@ -471,6 +580,18 @@ public partial class App : System.Windows.Application
         {
             _viewRefreshTimer.Stop();
             RefreshOpenPopups();
+        };
+        // Silently syncs hidden warmed popups during idle after new copies so
+        // reopening hours later already has the latest cards realized in RAM.
+        _hiddenSyncTimer = new System.Windows.Threading.DispatcherTimer(
+            System.Windows.Threading.DispatcherPriority.ApplicationIdle, dispatcher)
+        {
+            Interval = TimeSpan.FromMilliseconds(1500),
+        };
+        _hiddenSyncTimer.Tick += (_, _) =>
+        {
+            _hiddenSyncTimer.Stop();
+            SyncHiddenPopups();
         };
 
         // Never throws: a damaged or unreachable database used to end every
@@ -659,14 +780,15 @@ public partial class App : System.Windows.Application
             : _settings.Theme.Scheme;
         _effectiveScheme = effectiveScheme;
         var themeDict = PopupThemeBrushes.CreateThemeDictionary(effectiveScheme, _settings.ItemColors);
+        _themeDict = themeDict;
         Resources.MergedDictionaries.Clear();
         Resources.MergedDictionaries.Add(themeDict);
         if (_localizationDict is not null)
         {
             Resources.MergedDictionaries.Add(_localizationDict);
         }
-        _popup?.ApplyTheme(effectiveScheme);
-        _compactPopup?.ApplyTheme(effectiveScheme);
+        _popup?.ApplyTheme(effectiveScheme, themeDict);
+        _compactPopup?.ApplyTheme(effectiveScheme, themeDict);
         _settingsWindow?.ApplyTheme(effectiveScheme);
     }
 
@@ -816,16 +938,52 @@ public partial class App : System.Windows.Application
             if (head.Kind == ItemKind.Link)
             {
                 FetchPreviewInBackground(head);
+                FaviconService.PrewarmFromDisk([head.Content]);
             }
             else if (head.Kind == ItemKind.Image)
             {
                 PrewarmImageThumbnails([head]);
             }
+            else if (head.Kind == ItemKind.Character)
+            {
+                _ = Task.Run(() => EmojiService.Prewarm([head.Content]));
+            }
+            else if (head.Kind is ItemKind.File or ItemKind.Files)
+            {
+                var first = TextPreview.FirstNonEmptySegment(head.Content);
+                if (!string.IsNullOrWhiteSpace(first))
+                {
+                    CardFileFacts.Prewarm([first]);
+                }
+            }
+            ScheduleHiddenPopupSync();
         }
         catch (Exception ex)
         {
             LogError("copy-feedback", ex);
         }
+    }
+
+    private void ScheduleHiddenPopupSync() =>
+        Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.ApplicationIdle, () =>
+        {
+            if (_hiddenSyncTimer is null)
+            {
+                return;
+            }
+            _hiddenSyncTimer.Stop();
+            _hiddenSyncTimer.Start();
+        });
+
+    private void SyncHiddenPopups()
+    {
+        if (_store is null || IsIncognito)
+        {
+            return;
+        }
+        var latest = _store.Search("");
+        _compactPopup?.SyncHiddenFromStore(latest);
+        _popup?.SyncHiddenFromStore(latest);
     }
 
     private static void PrewarmImageThumbnails(IEnumerable<ClipboardItem> items) =>

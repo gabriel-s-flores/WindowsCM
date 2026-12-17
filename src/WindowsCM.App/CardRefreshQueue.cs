@@ -39,6 +39,7 @@ internal sealed class CardRefreshQueue
         CardFileFacts.Updated += Enqueue;
         ImageThumbnailCache.Updated += Enqueue;
         FaviconService.FaviconUpdated += Enqueue;
+        EmojiService.EmojiUpdated += Enqueue;
     }
 
     // Thread-safe: results land on worker threads.
@@ -96,6 +97,8 @@ internal sealed class CardRefreshQueue
             case ItemKind.Link:
                 return Contains(keys, LinkPreviewImages.LocalPath(item))
                     || Contains(keys, LinkDisplayHelper.GetDomain(item.Content));
+            case ItemKind.Character:
+                return Contains(keys, item.Content?.Trim());
             default:
                 return false;
         }
@@ -127,12 +130,43 @@ internal sealed class CardRefreshQueue
                 // converters ({Binding Converter=...}); an item never changes
                 // in place, so nothing notifies them. A DataContext round
                 // trip makes each binding run its converter again.
-                root.DataContext = null;
-                root.ClearValue(FrameworkElement.DataContextProperty);
+                BounceDataContext(root);
+                // PopupWindow hosts its per-kind body inside a nested
+                // ContentControl (CardTemplateSelector): bounce that body's
+                // template root too so inner Image/File/Link/Emoji bindings
+                // re-evaluate in place without tearing down the template.
+                if (FindNestedTemplateHost(root) is { } bodyHost && TemplateRoot(bodyHost) is { } bodyRoot)
+                {
+                    BounceDataContext(bodyRoot);
+                }
                 updated++;
             }
         }
         return updated;
+    }
+
+    private static void BounceDataContext(FrameworkElement element)
+    {
+        element.DataContext = null;
+        element.ClearValue(FrameworkElement.DataContextProperty);
+    }
+
+    private static ContentControl? FindNestedTemplateHost(DependencyObject parent)
+    {
+        var count = VisualTreeHelper.GetChildrenCount(parent);
+        for (var i = 0; i < count; i++)
+        {
+            var child = VisualTreeHelper.GetChild(parent, i);
+            if (child is ContentControl { ContentTemplateSelector: not null } host)
+            {
+                return host;
+            }
+            if (FindNestedTemplateHost(child) is { } nested)
+            {
+                return nested;
+            }
+        }
+        return null;
     }
 
     private static Panel? ItemsHost(DependencyObject parent)

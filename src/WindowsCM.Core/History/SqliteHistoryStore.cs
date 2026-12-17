@@ -10,6 +10,15 @@ public sealed class SqliteHistoryStore : IHistoryStore
 {
     private readonly SqliteConnection _connection;
     private bool _disposed;
+    // Read-through in-memory snapshot of the default popup query
+    // (ORDER BY pinned DESC, datetime DESC). Opening a popup after hours of
+    // idle used to hit cold SQLite disk pages and re-run json_valid() across
+    // hundreds of KB of CF_HTML metadata on the UI thread. Invalidated on
+    // every mutation so reads stay strictly consistent.
+    private IReadOnlyList<ClipboardItem>? _cachedOrderedAll;
+    private Dictionary<long, ClipboardItem>? _cachedById;
+    private bool _hasCachedLatest;
+    private ClipboardItem? _cachedLatest;
 
     // SQLITE_MAX_LIKE_PATTERN_LENGTH is 50,000 bytes; stay clear of it.
     private const int MaxLikePatternBytes = 40_000;
@@ -57,6 +66,7 @@ public sealed class SqliteHistoryStore : IHistoryStore
             bump.Parameters.AddWithValue("$title", (object?)item.Title ?? DBNull.Value);
             bump.Parameters.AddWithValue("$id", id);
             bump.ExecuteNonQuery();
+            InvalidateCache();
             return ReadById(id)!;
         }
 
@@ -68,6 +78,7 @@ public sealed class SqliteHistoryStore : IHistoryStore
             """;
         Bind(insert, item);
         var newId = (long)insert.ExecuteScalar()!;
+        InvalidateCache();
         return item with { Id = newId };
     }
 
@@ -83,10 +94,29 @@ public sealed class SqliteHistoryStore : IHistoryStore
         return ReadAll(reader);
     }
 
-    public ClipboardItem? GetById(long id) => ReadById(id);
+    public ClipboardItem? GetById(long id)
+    {
+        if (_cachedById is not null)
+        {
+            return _cachedById.TryGetValue(id, out var cached) ? cached : null;
+        }
+        return ReadById(id);
+    }
 
     public IReadOnlyList<string> ImageContents()
     {
+        if (_cachedOrderedAll is not null)
+        {
+            var cached = new List<string>();
+            for (var i = 0; i < _cachedOrderedAll.Count; i++)
+            {
+                if (_cachedOrderedAll[i].Kind == ItemKind.Image)
+                {
+                    cached.Add(_cachedOrderedAll[i].Content);
+                }
+            }
+            return cached;
+        }
         using var query = _connection.CreateCommand();
         query.CommandText = "SELECT content FROM clipboard WHERE type = $type";
         query.Parameters.AddWithValue("$type", nameof(ItemKind.Image));
@@ -103,6 +133,10 @@ public sealed class SqliteHistoryStore : IHistoryStore
     // skips unknown future types exactly like List() does.
     public ClipboardItem? GetLatest()
     {
+        if (_hasCachedLatest)
+        {
+            return _cachedLatest;
+        }
         using var query = _connection.CreateCommand();
         query.CommandText = $"""
             SELECT id, type, content, pinned, tag, datetime, {MetadataColumn}, title
@@ -114,9 +148,13 @@ public sealed class SqliteHistoryStore : IHistoryStore
         {
             if (ReadItem(reader) is { } item)
             {
+                _cachedLatest = item;
+                _hasCachedLatest = true;
                 return item;
             }
         }
+        _cachedLatest = null;
+        _hasCachedLatest = true;
         return null;
     }
 
@@ -130,6 +168,7 @@ public sealed class SqliteHistoryStore : IHistoryStore
         try
         {
             update.ExecuteNonQuery();
+            InvalidateCache();
             return -1;
         }
         catch (SqliteException ex) when (ex.SqliteErrorCode == 19)
@@ -145,7 +184,12 @@ public sealed class SqliteHistoryStore : IHistoryStore
         clear.CommandText = string.IsNullOrEmpty(guard)
             ? "DELETE FROM clipboard"
             : $"DELETE FROM clipboard WHERE {guard}";
-        return clear.ExecuteNonQuery();
+        var deleted = clear.ExecuteNonQuery();
+        if (deleted > 0)
+        {
+            InvalidateCache();
+        }
+        return deleted;
     }
 
     public int Evict(int maxCount, int maxAgeMinutes, DateTime utcNow,
@@ -163,12 +207,38 @@ public sealed class SqliteHistoryStore : IHistoryStore
         evict.Parameters.AddWithValue("$limit", maxCount);
         evict.Parameters.AddWithValue("$runAge", maxAgeMinutes > 0 ? 1 : 0);
         evict.Parameters.AddWithValue("$cutoff", Stamp(utcNow.AddMinutes(-maxAgeMinutes)));
-        return evict.ExecuteNonQuery();
+        var deleted = evict.ExecuteNonQuery();
+        if (deleted > 0)
+        {
+            InvalidateCache();
+        }
+        return deleted;
     }
 
     public IReadOnlyList<ClipboardItem> Search(string query, bool? pinned = null, string? tag = null,
         ItemKind? kind = null, bool excludePinned = false, bool excludeTagged = false)
     {
+        if (string.IsNullOrEmpty(query))
+        {
+            var all = GetOrLoadOrderedAll();
+            if (!pinned.HasValue && !excludePinned && string.IsNullOrEmpty(tag) && !excludeTagged && !kind.HasValue)
+            {
+                return all;
+            }
+            var filtered = new List<ClipboardItem>();
+            for (var i = 0; i < all.Count; i++)
+            {
+                var item = all[i];
+                if (pinned.HasValue && item.Pinned != pinned.Value) continue;
+                if (excludePinned && item.Pinned) continue;
+                if (!string.IsNullOrEmpty(tag) && !string.Equals(item.Tag, tag, StringComparison.Ordinal)) continue;
+                if (excludeTagged && item.Tag is not null) continue;
+                if (kind.HasValue && item.Kind != kind.Value) continue;
+                filtered.Add(item);
+            }
+            return filtered;
+        }
+
         using var search = _connection.CreateCommand();
         var sql = new System.Text.StringBuilder($"""
             SELECT id, type, content, pinned, tag, datetime, {MetadataColumn}, title
@@ -228,7 +298,10 @@ public sealed class SqliteHistoryStore : IHistoryStore
         touch.CommandText = "UPDATE clipboard SET datetime = $datetime WHERE id = $id";
         touch.Parameters.AddWithValue("$datetime", Stamp(utcNow));
         touch.Parameters.AddWithValue("$id", id);
-        touch.ExecuteNonQuery();
+        if (touch.ExecuteNonQuery() > 0)
+        {
+            InvalidateCache();
+        }
     }
 
     public bool Delete(long id)
@@ -236,7 +309,12 @@ public sealed class SqliteHistoryStore : IHistoryStore
         using var delete = _connection.CreateCommand();
         delete.CommandText = "DELETE FROM clipboard WHERE id = $id";
         delete.Parameters.AddWithValue("$id", id);
-        return delete.ExecuteNonQuery() > 0;
+        var deleted = delete.ExecuteNonQuery() > 0;
+        if (deleted)
+        {
+            InvalidateCache();
+        }
+        return deleted;
     }
 
     public void SetPinned(long id, bool pinned) => SetField(id, "pinned", pinned ? 1 : 0);
@@ -257,7 +335,10 @@ public sealed class SqliteHistoryStore : IHistoryStore
         update.Parameters.AddWithValue("$metadata", (object?)metadataJson ?? DBNull.Value);
         update.Parameters.AddWithValue("$title", (object?)title ?? DBNull.Value);
         update.Parameters.AddWithValue("$id", id);
-        update.ExecuteNonQuery();
+        if (update.ExecuteNonQuery() > 0)
+        {
+            InvalidateCache();
+        }
     }
 
     private void SetField(long id, string column, object value)
@@ -266,7 +347,10 @@ public sealed class SqliteHistoryStore : IHistoryStore
         update.CommandText = $"UPDATE clipboard SET {column} = $value WHERE id = $id";
         update.Parameters.AddWithValue("$value", value);
         update.Parameters.AddWithValue("$id", id);
-        update.ExecuteNonQuery();
+        if (update.ExecuteNonQuery() > 0)
+        {
+            InvalidateCache();
+        }
     }
 
     public void Dispose()
@@ -276,7 +360,40 @@ public sealed class SqliteHistoryStore : IHistoryStore
             return;
         }
         _disposed = true;
+        InvalidateCache();
         _connection.Dispose();
+    }
+
+    private void InvalidateCache()
+    {
+        _cachedOrderedAll = null;
+        _cachedById = null;
+        _hasCachedLatest = false;
+        _cachedLatest = null;
+    }
+
+    private IReadOnlyList<ClipboardItem> GetOrLoadOrderedAll()
+    {
+        if (_cachedOrderedAll is not null)
+        {
+            return _cachedOrderedAll;
+        }
+        using var query = _connection.CreateCommand();
+        query.CommandText = $"""
+            SELECT id, type, content, pinned, tag, datetime, {MetadataColumn}, title
+            FROM clipboard
+            ORDER BY pinned DESC, datetime DESC
+            """;
+        using var reader = query.ExecuteReader();
+        var items = ReadAll(reader);
+        var byId = new Dictionary<long, ClipboardItem>(items.Count);
+        for (var i = 0; i < items.Count; i++)
+        {
+            byId[items[i].Id] = items[i];
+        }
+        _cachedOrderedAll = items;
+        _cachedById = byId;
+        return items;
     }
 
     private ClipboardItem? ReadById(long id)
@@ -366,6 +483,9 @@ public sealed class SqliteHistoryStore : IHistoryStore
             CREATE INDEX IF NOT EXISTS idx_clipboard_pinned_datetime ON clipboard (pinned DESC, datetime DESC);
             CREATE INDEX IF NOT EXISTS idx_clipboard_protect ON clipboard (pinned, tag);
             PRAGMA journal_mode = WAL;
+            PRAGMA synchronous = NORMAL;
+            PRAGMA temp_store = MEMORY;
+            PRAGMA cache_size = -8000;
             PRAGMA busy_timeout = 5000;
             """;
         ddl.ExecuteNonQuery();
@@ -466,6 +586,7 @@ public sealed class SqliteHistoryStore : IHistoryStore
         using var command = _connection.CreateCommand();
         command.CommandText = sql;
         command.ExecuteNonQuery();
+        InvalidateCache();
     }
 
     private static string EscapeLike(string query) => query
@@ -500,7 +621,18 @@ public sealed class SqliteHistoryStore : IHistoryStore
         var fixes = new List<(long Id, string Stamp)>();
         using (var query = _connection.CreateCommand())
         {
-            query.CommandText = "SELECT id, datetime FROM clipboard";
+            // Fast path: let SQLite filter canonical plausible timestamps using
+            // the datetime index so modern databases return 0 rows on startup
+            // without reading table pages or parsing every stamp in .NET.
+            query.CommandText = """
+                SELECT id, datetime FROM clipboard
+                WHERE datetime IS NOT NULL
+                  AND (
+                    datetime NOT GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9] [0-9][0-9]:[0-9][0-9]:[0-9][0-9]*'
+                    OR datetime < '1970'
+                    OR datetime >= '2201'
+                  )
+                """;
             using var reader = query.ExecuteReader();
             while (reader.Read())
             {

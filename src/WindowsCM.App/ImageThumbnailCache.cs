@@ -43,7 +43,7 @@ internal static class ImageThumbnailCache
             try { work(); }
             finally { DecodeSlots.Release(); }
         }),
-        freshFor: TimeSpan.FromSeconds(30),
+        freshFor: TimeSpan.FromMinutes(10),
         capacity: 128,
         comparer: StringComparer.OrdinalIgnoreCase);
 

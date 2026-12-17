@@ -74,6 +74,26 @@ internal static class CardFileFacts
             ? TryGet(TextPreview.FirstNonEmptySegment(item.Content))
             : null;
 
+    // Prewarms extension icons and file facts for recent File/Files items on
+    // the background STA worker so the UI never blocks on first open.
+    public static void Prewarm(IEnumerable<string> rawPaths)
+    {
+        var paths = rawPaths
+            .Select(FileDisplayHelper.NormalizePath)
+            .Where(p => !string.IsNullOrWhiteSpace(p))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        if (paths.Count == 0)
+        {
+            return;
+        }
+        Worker.Post(() => FileIconService.PrewarmExtensions(paths));
+        foreach (var path in paths)
+        {
+            _ = Cache.TryGet(path, out _);
+        }
+    }
+
     // Formatted answers (sizes, durations) follow the UI language.
     public static void Clear() => Cache.Clear();
 

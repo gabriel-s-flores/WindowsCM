@@ -8,6 +8,13 @@ namespace WindowsCM.App;
 
 public static class ScrollbarPositionHelper
 {
+    private static readonly DependencyProperty AppliedStateProperty =
+        DependencyProperty.RegisterAttached(
+            "AppliedState",
+            typeof(int),
+            typeof(ScrollbarPositionHelper),
+            new PropertyMetadata(-1));
+
     public static void ApplyPositions(
         DependencyObject? root,
         VerticalScrollbarPosition verticalPos,
@@ -17,6 +24,12 @@ public static class ScrollbarPositionHelper
 
         var scrollViewer = root as ScrollViewer ?? FindDescendant<ScrollViewer>(root);
         if (scrollViewer == null) return;
+
+        var state = ((int)verticalPos << 8) | (int)horizontalPos;
+        if (scrollViewer.IsLoaded && (int)scrollViewer.GetValue(AppliedStateProperty) == state)
+        {
+            return;
+        }
 
         if (!scrollViewer.IsLoaded)
         {
@@ -37,12 +50,18 @@ public static class ScrollbarPositionHelper
         VerticalScrollbarPosition verticalPos,
         HorizontalScrollbarPosition horizontalPos)
     {
+        var state = ((int)verticalPos << 8) | (int)horizontalPos;
         if (VisualTreeHelper.GetChildrenCount(scrollViewer) == 0)
         {
             scrollViewer.ApplyTemplate();
         }
 
         if (VisualTreeHelper.GetChildrenCount(scrollViewer) == 0) return;
+
+        if ((int)scrollViewer.GetValue(AppliedStateProperty) == state)
+        {
+            return;
+        }
 
         var grid = VisualTreeHelper.GetChild(scrollViewer, 0) as Grid;
         if (grid == null) return;
@@ -96,6 +115,8 @@ public static class ScrollbarPositionHelper
                 if (hScrollBar != null) Grid.SetRow(hScrollBar, 1);
             }
         }
+
+        scrollViewer.SetValue(AppliedStateProperty, state);
     }
 
     private static T? FindDescendant<T>(DependencyObject? parent) where T : DependencyObject

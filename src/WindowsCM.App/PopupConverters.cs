@@ -388,7 +388,9 @@ internal sealed class CharacterFallbackVisibilityConverter : IValueConverter
             return Visibility.Collapsed;
         }
 
-        return EmojiDetector.IsAllEmojis(content) ? Visibility.Collapsed : Visibility.Visible;
+        // Show the crisp text glyph immediately while the async Direct2D color
+        // bitmap renders off the UI thread; hide once the cached bitmap lands.
+        return EmojiService.HasCachedThumbnail(content) ? Visibility.Collapsed : Visibility.Visible;
     }
 
     public object ConvertBack(object value, Type targetType, object parameter, CultureInfo culture) =>
@@ -408,8 +410,14 @@ internal sealed class CardPinIconConverter : IValueConverter
 // Pin brush for card header button: gold if pinned, muted gray if not.
 internal sealed class CardPinBrushConverter : IValueConverter
 {
-    private static readonly System.Windows.Media.Brush GoldBrush = new SolidColorBrush(System.Windows.Media.Color.FromRgb(0xFF, 0xB9, 0x00));
-    private static readonly System.Windows.Media.Brush MutedBrush = new SolidColorBrush(System.Windows.Media.Color.FromRgb(0x8E, 0x8E, 0x93));
+    private static readonly System.Windows.Media.Brush GoldBrush = Freeze(new SolidColorBrush(System.Windows.Media.Color.FromRgb(0xFF, 0xB9, 0x00)));
+    private static readonly System.Windows.Media.Brush MutedBrush = Freeze(new SolidColorBrush(System.Windows.Media.Color.FromRgb(0x8E, 0x8E, 0x93)));
+
+    private static SolidColorBrush Freeze(SolidColorBrush brush)
+    {
+        brush.Freeze();
+        return brush;
+    }
 
     public object Convert(object value, Type targetType, object parameter, CultureInfo culture) =>
         value is true ? GoldBrush : MutedBrush;
@@ -784,6 +792,7 @@ internal sealed class KindBrushConverter : IValueConverter
 internal sealed class KindBackgroundBrushConverter : IValueConverter
 {
     private static readonly KindBrushConverter KindConverter = new();
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<uint, SolidColorBrush> TintedCache = new();
 
     public object Convert(object value, Type targetType, object parameter, CultureInfo culture)
     {
@@ -793,9 +802,14 @@ internal sealed class KindBackgroundBrushConverter : IValueConverter
             var isLight = System.Windows.Application.Current?.Resources["CardBackgroundBrush"] is SolidColorBrush scb && scb.Color.R > 200;
             byte alpha = isLight ? (byte)0x1F : (byte)0x26;
             var c = accentBrush.Color;
-            var bgBrush = new SolidColorBrush(System.Windows.Media.Color.FromArgb(alpha, c.R, c.G, c.B));
-            bgBrush.Freeze();
-            return bgBrush;
+            var key = ((uint)alpha << 24) | ((uint)c.R << 16) | ((uint)c.G << 8) | c.B;
+            return TintedCache.GetOrAdd(key, static k =>
+            {
+                var b = new SolidColorBrush(System.Windows.Media.Color.FromArgb(
+                    (byte)(k >> 24), (byte)(k >> 16), (byte)(k >> 8), (byte)k));
+                b.Freeze();
+                return b;
+            });
         }
 
         return System.Windows.Media.Brushes.Transparent;

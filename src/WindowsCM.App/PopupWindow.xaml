@@ -456,6 +456,285 @@
     <ItemsPanelTemplate x:Key="VerticalItemsPanelTemplate">
       <VirtualizingStackPanel Orientation="Vertical" />
     </ItemsPanelTemplate>
+
+    <!-- Lean per-kind body templates: each card builds only its own visual
+         branch instead of all 7 collapsed subtrees and ~50 bindings. -->
+    <DataTemplate x:Key="LargeImageBodyTemplate" DataType="{x:Type core:ClipboardItem}">
+      <Border Background="{DynamicResource PreviewImageBackgroundBrush}" CornerRadius="6"
+              HorizontalAlignment="Stretch" VerticalAlignment="Stretch">
+        <Image Source="{Binding Converter={StaticResource ImageThumb}}"
+               Stretch="Uniform" MaxHeight="145" HorizontalAlignment="Center"
+               VerticalAlignment="Center" />
+      </Border>
+    </DataTemplate>
+
+    <DataTemplate x:Key="LargeCodeBodyTemplate" DataType="{x:Type core:ClipboardItem}">
+      <Border Background="{DynamicResource PreviewCodeBackgroundBrush}"
+              BorderBrush="{DynamicResource PreviewCodeBorderBrush}" BorderThickness="1"
+              CornerRadius="6" Padding="8,6" HorizontalAlignment="Stretch"
+              VerticalAlignment="Stretch">
+        <TextBlock local:SyntaxHighlightHelper.CodeContent="{Binding Converter={StaticResource CodeContent}}"
+                   FontFamily="Cascadia Code, Consolas, Courier New, Segoe UI Emoji"
+                   FontSize="11" Foreground="{DynamicResource PreviewCodeForegroundBrush}" TextWrapping="NoWrap"
+                   LineHeight="16" LineStackingStrategy="BlockLineHeight"
+                   MaxHeight="145" TextTrimming="CharacterEllipsis" />
+      </Border>
+    </DataTemplate>
+
+    <DataTemplate x:Key="LargeCharacterBodyTemplate" DataType="{x:Type core:ClipboardItem}">
+      <Border Background="{DynamicResource PreviewCharBackgroundBrush}"
+              BorderBrush="{DynamicResource PreviewCharBorderBrush}" BorderThickness="1"
+              CornerRadius="6" HorizontalAlignment="Stretch" VerticalAlignment="Stretch">
+        <Grid HorizontalAlignment="Center" VerticalAlignment="Center">
+          <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center" MaxWidth="195">
+            <Image Source="{Binding Converter={StaticResource EmojiThumbnail}}"
+                   MaxWidth="190" MaxHeight="85"
+                   RenderOptions.BitmapScalingMode="HighQuality"
+                   HorizontalAlignment="Center" VerticalAlignment="Center" />
+            <TextBlock Text="{Binding Content}"
+                       Visibility="{Binding Converter={StaticResource CharacterFallbackVisibility}}"
+                       FontFamily="Segoe UI Variable Text, Segoe UI, sans-serif"
+                       FontSize="44" FontWeight="SemiBold"
+                       Foreground="{DynamicResource PreviewCharTextBrush}"
+                       HorizontalAlignment="Center" VerticalAlignment="Center" />
+            <TextBlock Text="{Binding Converter={StaticResource CharacterCode}}"
+                       FontFamily="Cascadia Code, Consolas" FontSize="11"
+                       Foreground="{DynamicResource PreviewCharTextBrush}"
+                       HorizontalAlignment="Center" Margin="0,6,0,0"
+                       TextTrimming="CharacterEllipsis" MaxWidth="190" />
+          </StackPanel>
+        </Grid>
+      </Border>
+    </DataTemplate>
+
+    <DataTemplate x:Key="LargeFileBodyTemplate" DataType="{x:Type core:ClipboardItem}">
+      <Grid VerticalAlignment="Stretch">
+        <!-- Video/photo/PDF Shell thumbnail once background probe lands -->
+        <Border Visibility="{Binding Converter={StaticResource ImagePreviewVisibility}}"
+                Background="{DynamicResource PreviewImageBackgroundBrush}" CornerRadius="6"
+                HorizontalAlignment="Stretch" VerticalAlignment="Stretch">
+          <Grid HorizontalAlignment="Stretch" VerticalAlignment="Stretch">
+            <Image Source="{Binding Converter={StaticResource ImageThumb}}"
+                   Stretch="Uniform" MaxHeight="145" HorizontalAlignment="Center"
+                   VerticalAlignment="Center" />
+            <Border Visibility="{Binding Converter={StaticResource VideoOverlayVisibility}}"
+                    HorizontalAlignment="Right" VerticalAlignment="Bottom"
+                    Margin="0,0,6,6"
+                    Background="#D8000000" CornerRadius="4" Padding="6,2">
+              <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                <TextBlock Text="&#xE714;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets"
+                           FontSize="8" Foreground="#E0E0E0"
+                           Margin="0,0,4,0" VerticalAlignment="Center" />
+                <TextBlock Text="{Binding Converter={StaticResource VideoOverlayBadge}}"
+                           FontFamily="Segoe UI Variable Text, Segoe UI, sans-serif"
+                           FontSize="9.5" FontWeight="SemiBold"
+                           Foreground="#FFFFFF" VerticalAlignment="Center" />
+              </StackPanel>
+            </Border>
+          </Grid>
+        </Border>
+        <!-- Windows System Icon + File details while probing or when no thumbnail -->
+        <Border Visibility="{Binding Converter={StaticResource FilePreviewVisibility}}"
+                Background="{DynamicResource PreviewFileBackgroundBrush}"
+                BorderBrush="{DynamicResource PreviewFileBorderBrush}" BorderThickness="1"
+                CornerRadius="6" Padding="10,8" HorizontalAlignment="Stretch"
+                VerticalAlignment="Stretch">
+          <Grid VerticalAlignment="Center" HorizontalAlignment="Stretch">
+            <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center" MaxWidth="190">
+              <Image Source="{Binding Converter={StaticResource FileIcon}}"
+                     Width="40" Height="40" HorizontalAlignment="Center"
+                     RenderOptions.BitmapScalingMode="HighQuality" Margin="0,0,0,6" />
+              <TextBlock Text="{Binding Converter={StaticResource FileDisplayName}}"
+                         FontFamily="Segoe UI Variable Text, Segoe UI, sans-serif"
+                         FontSize="12" FontWeight="SemiBold"
+                         Foreground="{DynamicResource CardTitleBrush}"
+                         TextAlignment="Center" HorizontalAlignment="Center"
+                         TextTrimming="CharacterEllipsis" MaxWidth="180" />
+              <TextBlock Text="{Binding Converter={StaticResource FileDetailsSummary}}"
+                         FontFamily="Segoe UI Variable Text, Segoe UI, sans-serif"
+                         FontSize="11"
+                         Foreground="{DynamicResource PreviewFileSecondaryTextBrush}"
+                         TextAlignment="Center" HorizontalAlignment="Center"
+                         Margin="0,2,0,0" TextTrimming="CharacterEllipsis" MaxWidth="180" />
+              <TextBlock Text="{Binding Converter={StaticResource FileListSummary}}"
+                         FontFamily="Segoe UI Variable Text, Segoe UI, sans-serif"
+                         FontSize="10"
+                         Foreground="{DynamicResource PreviewFileSecondaryTextBrush}"
+                         TextAlignment="Center" HorizontalAlignment="Center"
+                         Margin="0,4,0,0" LineHeight="14" LineStackingStrategy="BlockLineHeight"
+                         TextTrimming="CharacterEllipsis" MaxWidth="180" />
+            </StackPanel>
+          </Grid>
+        </Border>
+      </Grid>
+    </DataTemplate>
+
+    <DataTemplate x:Key="LargeLinkBodyTemplate" DataType="{x:Type core:ClipboardItem}">
+      <Border Background="{DynamicResource PreviewLinkBackgroundBrush}"
+              BorderBrush="{DynamicResource PreviewLinkBorderBrush}" BorderThickness="1"
+              CornerRadius="6" Padding="8,7" HorizontalAlignment="Stretch"
+              VerticalAlignment="Stretch">
+        <Grid HorizontalAlignment="Stretch" VerticalAlignment="Stretch">
+          <Grid Visibility="{Binding Converter={StaticResource LinkHasPreviewImageVisibility}}">
+            <Grid.RowDefinitions>
+              <RowDefinition Height="*" />
+              <RowDefinition Height="Auto" />
+            </Grid.RowDefinitions>
+            <Border Grid.Row="0" CornerRadius="5" ClipToBounds="True" Background="{DynamicResource PreviewImageBackgroundBrush}"
+                    Margin="0,0,0,5">
+              <Image Source="{Binding Converter={StaticResource LinkPreviewImage}}"
+                     Stretch="UniformToFill" HorizontalAlignment="Center" VerticalAlignment="Center"
+                     RenderOptions.BitmapScalingMode="HighQuality" />
+            </Border>
+            <StackPanel Grid.Row="1" VerticalAlignment="Bottom">
+              <TextBlock Text="{Binding Converter={StaticResource LinkTitleOrPath}}"
+                         FontFamily="Segoe UI Variable Text, Segoe UI, sans-serif"
+                         FontSize="11" FontWeight="SemiBold"
+                         Foreground="{DynamicResource CardTitleBrush}"
+                         TextTrimming="CharacterEllipsis" />
+              <TextBlock Text="{Binding Converter={StaticResource LinkDescription}}"
+                         Visibility="{Binding Converter={StaticResource LinkHasDescriptionVisibility}}"
+                         FontFamily="Segoe UI Variable Text, Segoe UI, sans-serif"
+                         FontSize="10" Foreground="{DynamicResource PreviewLinkSecondaryTextBrush}"
+                         TextWrapping="Wrap" MaxHeight="28" LineHeight="14" LineStackingStrategy="BlockLineHeight"
+                         TextTrimming="CharacterEllipsis" Margin="0,2,0,0" />
+              <StackPanel Orientation="Horizontal" Margin="0,3,0,0" VerticalAlignment="Center">
+                <Image Source="{Binding Converter={StaticResource LinkFavicon}}"
+                       Width="12" Height="12" Margin="0,0,4,0" VerticalAlignment="Center"
+                       RenderOptions.BitmapScalingMode="HighQuality" />
+                <TextBlock Text="{Binding Converter={StaticResource LinkDomain}}"
+                           FontFamily="Segoe UI Variable Text, Segoe UI, sans-serif"
+                           FontSize="10" Foreground="{DynamicResource PreviewLinkSecondaryTextBrush}"
+                           Opacity="0.8" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+              </StackPanel>
+            </StackPanel>
+          </Grid>
+          <Grid Visibility="{Binding Converter={StaticResource LinkHasPreviewImageVisibility}, ConverterParameter=Invert}"
+                VerticalAlignment="Center" HorizontalAlignment="Stretch">
+            <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center" MaxWidth="195">
+              <Border Width="46" Height="46" CornerRadius="10"
+                      Background="{DynamicResource FaviconContainerBackgroundBrush}"
+                      BorderBrush="{DynamicResource FaviconContainerBorderBrush}" BorderThickness="1"
+                      HorizontalAlignment="Center" Margin="0,0,0,7">
+                <Grid HorizontalAlignment="Center" VerticalAlignment="Center">
+                  <TextBlock Text="&#xE774;"
+                             FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets"
+                             FontSize="22" Foreground="{DynamicResource KindLinkBrush}"
+                             HorizontalAlignment="Center" VerticalAlignment="Center" />
+                  <Image Source="{Binding Converter={StaticResource LinkFavicon}}"
+                         Width="32" Height="32" HorizontalAlignment="Center" VerticalAlignment="Center"
+                         RenderOptions.BitmapScalingMode="HighQuality" />
+                </Grid>
+              </Border>
+              <TextBlock Text="{Binding Converter={StaticResource LinkDomain}}"
+                         FontFamily="Segoe UI Variable Text, Segoe UI, sans-serif"
+                         FontSize="13" FontWeight="SemiBold"
+                         Foreground="{DynamicResource CardTitleBrush}"
+                         TextAlignment="Center" HorizontalAlignment="Center"
+                         TextTrimming="CharacterEllipsis" MaxWidth="185" />
+              <TextBlock Text="{Binding Converter={StaticResource LinkTitleOrPath}}"
+                         FontFamily="Segoe UI Variable Text, Segoe UI, sans-serif"
+                         FontSize="11"
+                         Foreground="{DynamicResource PreviewLinkSecondaryTextBrush}"
+                         TextAlignment="Center" HorizontalAlignment="Center"
+                         Margin="0,2,0,0" TextTrimming="CharacterEllipsis" MaxWidth="185" />
+              <TextBlock Text="{Binding Converter={StaticResource LinkDisplayUrl}}"
+                         FontFamily="Segoe UI Variable Text, Segoe UI, sans-serif"
+                         FontSize="10"
+                         Foreground="{DynamicResource PreviewLinkSecondaryTextBrush}"
+                         Opacity="0.8"
+                         TextAlignment="Center" HorizontalAlignment="Center"
+                         Margin="0,3,0,0" TextTrimming="CharacterEllipsis" MaxWidth="185" />
+            </StackPanel>
+          </Grid>
+        </Grid>
+      </Border>
+    </DataTemplate>
+
+    <DataTemplate x:Key="LargeTextBodyTemplate" DataType="{x:Type core:ClipboardItem}">
+      <Border Background="{DynamicResource PreviewTextBackgroundBrush}"
+              BorderBrush="{DynamicResource PreviewTextBorderBrush}" BorderThickness="1"
+              CornerRadius="6" Padding="8,6" HorizontalAlignment="Stretch"
+              VerticalAlignment="Stretch">
+        <TextBlock Text="{Binding Converter={StaticResource PreviewText}}"
+                   FontFamily="Segoe UI Variable Text, Segoe UI Emoji, Segoe UI, sans-serif"
+                   FontSize="12" Foreground="{DynamicResource PreviewTextForegroundBrush}" TextWrapping="Wrap"
+                   LineHeight="17" LineStackingStrategy="BlockLineHeight"
+                   MaxHeight="145" TextTrimming="CharacterEllipsis" />
+      </Border>
+    </DataTemplate>
+
+    <DataTemplate x:Key="LargeAudioBodyTemplate" DataType="{x:Type core:ClipboardItem}">
+      <Border Background="{DynamicResource PreviewFileBackgroundBrush}"
+              BorderBrush="{DynamicResource PreviewFileBorderBrush}" BorderThickness="1"
+              CornerRadius="6" Padding="8,7" HorizontalAlignment="Stretch"
+              VerticalAlignment="Stretch">
+        <Grid HorizontalAlignment="Stretch" VerticalAlignment="Stretch">
+          <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+          </Grid.RowDefinitions>
+          <Grid Grid.Row="0" HorizontalAlignment="Center" Margin="0,2,0,5">
+            <Border Visibility="{Binding Converter={StaticResource AudioHasCoverVisibility}}"
+                    Width="72" Height="72" CornerRadius="6" ClipToBounds="True"
+                    Background="{DynamicResource PreviewImageBackgroundBrush}"
+                    BorderBrush="{DynamicResource CardBorderBrush}" BorderThickness="1">
+              <Image Source="{Binding Converter={StaticResource AudioCoverImage}}"
+                     Stretch="UniformToFill" HorizontalAlignment="Center" VerticalAlignment="Center"
+                     RenderOptions.BitmapScalingMode="HighQuality" />
+            </Border>
+            <Border Visibility="{Binding Converter={StaticResource AudioHasCoverVisibility}, ConverterParameter=Invert}"
+                    Width="56" Height="56" CornerRadius="28"
+                    Background="{Binding Converter={StaticResource KindBackgroundBrush}}"
+                    BorderBrush="{Binding Converter={StaticResource KindBrush}}" BorderThickness="1"
+                    HorizontalAlignment="Center" VerticalAlignment="Center">
+              <TextBlock Text="&#xEC4F;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets"
+                         FontSize="22" Foreground="{Binding Converter={StaticResource KindBrush}}"
+                         HorizontalAlignment="Center" VerticalAlignment="Center" />
+            </Border>
+          </Grid>
+          <StackPanel Grid.Row="1" VerticalAlignment="Center" HorizontalAlignment="Center" MaxWidth="210">
+            <TextBlock Text="{Binding Converter={StaticResource AudioTrackTitle}}"
+                       FontFamily="Segoe UI Variable Text, Segoe UI, sans-serif"
+                       FontSize="11.5" FontWeight="SemiBold"
+                       Foreground="{DynamicResource CardTitleBrush}"
+                       TextAlignment="Center" HorizontalAlignment="Center"
+                       TextTrimming="CharacterEllipsis" MaxWidth="200" />
+            <TextBlock Text="{Binding Converter={StaticResource AudioArtistAlbum}}"
+                       Visibility="{Binding Converter={StaticResource AudioHasArtistOrAlbumVisibility}}"
+                       FontFamily="Segoe UI Variable Text, Segoe UI, sans-serif"
+                       FontSize="10"
+                       Foreground="{DynamicResource PreviewFileSecondaryTextBrush}"
+                       TextAlignment="Center" HorizontalAlignment="Center"
+                       Margin="0,1,0,0" TextTrimming="CharacterEllipsis" MaxWidth="200" />
+            <Border HorizontalAlignment="Center" Margin="0,3,0,0"
+                    Background="{DynamicResource SearchBoxBackgroundBrush}"
+                    BorderBrush="{DynamicResource SearchBoxBorderBrush}" BorderThickness="1"
+                    CornerRadius="9" Padding="7,2">
+              <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                <TextBlock Text="&#xEC4F;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets"
+                           FontSize="9" Foreground="{Binding Converter={StaticResource KindBrush}}"
+                           Margin="0,0,4,0" VerticalAlignment="Center" />
+                <TextBlock Text="{Binding Converter={StaticResource AudioDurationAndSize}}"
+                           FontFamily="Segoe UI Variable Text, Segoe UI, sans-serif"
+                           FontSize="10" FontWeight="Medium"
+                           Foreground="{DynamicResource PreviewFileSecondaryTextBrush}"
+                           VerticalAlignment="Center" />
+              </StackPanel>
+            </Border>
+          </StackPanel>
+        </Grid>
+      </Border>
+    </DataTemplate>
+
+    <local:CardTemplateSelector x:Key="LargeCardBodySelector"
+                                TextTemplate="{StaticResource LargeTextBodyTemplate}"
+                                CodeTemplate="{StaticResource LargeCodeBodyTemplate}"
+                                ImageTemplate="{StaticResource LargeImageBodyTemplate}"
+                                CharacterTemplate="{StaticResource LargeCharacterBodyTemplate}"
+                                FileTemplate="{StaticResource LargeFileBodyTemplate}"
+                                AudioTemplate="{StaticResource LargeAudioBodyTemplate}"
+                                LinkTemplate="{StaticResource LargeLinkBodyTemplate}" />
   </Window.Resources>
   <Grid>
     <!-- The shadow comes from an empty twin of the root border, behind it.
@@ -464,7 +743,7 @@
          once per scroll frame: the largest cost of scrolling. -->
     <Border Background="{DynamicResource PopupBackgroundBrush}" CornerRadius="8" IsHitTestVisible="False">
       <Border.Effect>
-        <DropShadowEffect BlurRadius="20" ShadowDepth="2"
+        <DropShadowEffect BlurRadius="20" ShadowDepth="2" RenderingBias="Performance"
                           Opacity="{DynamicResource PopupShadowOpacity}"
                           Color="{DynamicResource PopupShadowColor}" />
       </Border.Effect>
@@ -649,6 +928,10 @@
                  HorizontalAlignment="Stretch"
                  ScrollViewer.HorizontalScrollBarVisibility="Auto"
                  ScrollViewer.VerticalScrollBarVisibility="Disabled"
+                 VirtualizingPanel.IsVirtualizing="True"
+                 VirtualizingPanel.VirtualizationMode="Recycling"
+                 VirtualizingPanel.CacheLength="1,1"
+                 VirtualizingPanel.CacheLengthUnit="Page"
                  VirtualizingPanel.ScrollUnit="Pixel"
                  PreviewMouseWheel="OnItemsListPreviewMouseWheel"
                  PreviewMouseDown="OnItemsListPreviewMouseDown"
@@ -731,306 +1014,12 @@
 
                 </DockPanel>
 
-                <!-- Center: Card Body Preview -->
-                <Grid VerticalAlignment="Stretch">
-                  <!-- Case 1: Image / Video Preview (Direct image, local image file or video frame) -->
-                  <Border Visibility="{Binding Converter={StaticResource ImagePreviewVisibility}}"
-                          Background="{DynamicResource PreviewImageBackgroundBrush}" CornerRadius="6" HorizontalAlignment="Stretch"
-                          VerticalAlignment="Stretch">
-                    <Grid HorizontalAlignment="Stretch" VerticalAlignment="Stretch">
-                      <Image Source="{Binding Converter={StaticResource ImageThumb}}"
-                             Stretch="Uniform" MaxHeight="145" HorizontalAlignment="Center"
-                             VerticalAlignment="Center" />
-
-                      <!-- Video Duration & Size Overlay Badge (Bottom-Right corner) -->
-                      <Border Visibility="{Binding Converter={StaticResource VideoOverlayVisibility}}"
-                              HorizontalAlignment="Right" VerticalAlignment="Bottom"
-                              Margin="0,0,6,6"
-                              Background="#D8000000" CornerRadius="4" Padding="6,2">
-                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                          <TextBlock Text="&#xE714;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets"
-                                     FontSize="8" Foreground="#E0E0E0"
-                                     Margin="0,0,4,0" VerticalAlignment="Center" />
-                          <TextBlock Text="{Binding Converter={StaticResource VideoOverlayBadge}}"
-                                     FontFamily="Segoe UI Variable Text, Segoe UI, sans-serif"
-                                     FontSize="9.5" FontWeight="SemiBold"
-                                     Foreground="#FFFFFF" VerticalAlignment="Center" />
-                        </StackPanel>
-                      </Border>
-                    </Grid>
-                  </Border>
-
-                  <!-- Case 2: Code Preview (Dark editor style or clean light code box with syntax highlighting) -->
-                  <Border Visibility="{Binding Converter={StaticResource CodePreviewVisibility}}"
-                          Background="{DynamicResource PreviewCodeBackgroundBrush}"
-                          BorderBrush="{DynamicResource PreviewCodeBorderBrush}" BorderThickness="1"
-                          CornerRadius="6" Padding="8,6" HorizontalAlignment="Stretch"
-                          VerticalAlignment="Stretch">
-                    <TextBlock local:SyntaxHighlightHelper.CodeContent="{Binding Converter={StaticResource CodeContent}}"
-                               FontFamily="Cascadia Code, Consolas, Courier New, Segoe UI Emoji"
-                               FontSize="11" Foreground="{DynamicResource PreviewCodeForegroundBrush}" TextWrapping="NoWrap"
-                               LineHeight="16" LineStackingStrategy="BlockLineHeight"
-                               MaxHeight="145" TextTrimming="CharacterEllipsis" />
-                  </Border>
-
-                  <!-- Case 3: Character / Emoji Preview (Prominent full-color emoji thumbnail) -->
-                  <Border Visibility="{Binding Converter={StaticResource CharacterPreviewVisibility}}"
-                          Background="{DynamicResource PreviewCharBackgroundBrush}"
-                          BorderBrush="{DynamicResource PreviewCharBorderBrush}" BorderThickness="1"
-                          CornerRadius="6" HorizontalAlignment="Stretch" VerticalAlignment="Stretch">
-                    <Grid HorizontalAlignment="Center" VerticalAlignment="Center">
-                      <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center" MaxWidth="195">
-                        <!-- Native Windows 11 Full-Color Fluent Emoji Thumbnail (Direct2D / DirectWrite) -->
-                        <Image Source="{Binding Converter={StaticResource EmojiThumbnail}}"
-                               MaxWidth="190" MaxHeight="85"
-                               RenderOptions.BitmapScalingMode="HighQuality"
-                               HorizontalAlignment="Center" VerticalAlignment="Center" />
-
-                        <!-- Fallback TextBlock for non-emoji characters (e.g. letters, symbols) -->
-                        <TextBlock Text="{Binding Content}"
-                                   Visibility="{Binding Converter={StaticResource CharacterFallbackVisibility}}"
-                                   FontFamily="Segoe UI Variable Text, Segoe UI, sans-serif"
-                                   FontSize="44" FontWeight="SemiBold"
-                                   Foreground="{DynamicResource PreviewCharTextBrush}"
-                                   HorizontalAlignment="Center" VerticalAlignment="Center" />
-
-                        <!-- Unicode Code Point or Emoji Count Summary -->
-                        <TextBlock Text="{Binding Converter={StaticResource CharacterCode}}"
-                                   FontFamily="Cascadia Code, Consolas" FontSize="11"
-                                   Foreground="{DynamicResource PreviewCharTextBrush}"
-                                   HorizontalAlignment="Center" Margin="0,6,0,0"
-                                   TextTrimming="CharacterEllipsis" MaxWidth="190" />
-                      </StackPanel>
-                    </Grid>
-                  </Border>
-
-                  <!-- Case 4: File / Files Preview (Windows System Icon + File details) -->
-                  <Border Visibility="{Binding Converter={StaticResource FilePreviewVisibility}}"
-                          Background="{DynamicResource PreviewFileBackgroundBrush}"
-                          BorderBrush="{DynamicResource PreviewFileBorderBrush}" BorderThickness="1"
-                          CornerRadius="6" Padding="10,8" HorizontalAlignment="Stretch"
-                          VerticalAlignment="Stretch">
-                    <Grid VerticalAlignment="Center" HorizontalAlignment="Stretch">
-                      <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center" MaxWidth="190">
-                        <!-- Windows System Icon (Large 32x32 / 48x48) -->
-                        <Image Source="{Binding Converter={StaticResource FileIcon}}"
-                               Width="40" Height="40" HorizontalAlignment="Center"
-                               RenderOptions.BitmapScalingMode="HighQuality" Margin="0,0,0,6" />
-
-                        <!-- Clean File Name or File Count -->
-                        <TextBlock Text="{Binding Converter={StaticResource FileDisplayName}}"
-                                   FontFamily="Segoe UI Variable Text, Segoe UI, sans-serif"
-                                   FontSize="12" FontWeight="SemiBold"
-                                   Foreground="{DynamicResource CardTitleBrush}"
-                                   TextAlignment="Center" HorizontalAlignment="Center"
-                                   TextTrimming="CharacterEllipsis" MaxWidth="180" />
-
-                        <!-- File Details (Type + Size or Count) -->
-                        <TextBlock Text="{Binding Converter={StaticResource FileDetailsSummary}}"
-                                   FontFamily="Segoe UI Variable Text, Segoe UI, sans-serif"
-                                   FontSize="11"
-                                   Foreground="{DynamicResource PreviewFileSecondaryTextBrush}"
-                                   TextAlignment="Center" HorizontalAlignment="Center"
-                                   Margin="0,2,0,0" TextTrimming="CharacterEllipsis" MaxWidth="180" />
-
-                        <!-- Optional Multi-file list preview or Directory indicator -->
-                        <TextBlock Text="{Binding Converter={StaticResource FileListSummary}}"
-                                   FontFamily="Segoe UI Variable Text, Segoe UI, sans-serif"
-                                   FontSize="10"
-                                   Foreground="{DynamicResource PreviewFileSecondaryTextBrush}"
-                                   TextAlignment="Center" HorizontalAlignment="Center"
-                                   Margin="0,4,0,0" LineHeight="14" LineStackingStrategy="BlockLineHeight"
-                                   TextTrimming="CharacterEllipsis" MaxWidth="180" />
-                      </StackPanel>
-                    </Grid>
-                  </Border>
-
-                  <!-- Case 5: Link / Website Preview (Rich preview with thumbnail or clean favicon fallback) -->
-                  <Border Visibility="{Binding Converter={StaticResource LinkPreviewVisibility}}"
-                          Background="{DynamicResource PreviewLinkBackgroundBrush}"
-                          BorderBrush="{DynamicResource PreviewLinkBorderBrush}" BorderThickness="1"
-                          CornerRadius="6" Padding="8,7" HorizontalAlignment="Stretch"
-                          VerticalAlignment="Stretch">
-                    <Grid HorizontalAlignment="Stretch" VerticalAlignment="Stretch">
-                      <!-- 5A: Rich Website Preview with Banner Thumbnail -->
-                      <Grid Visibility="{Binding Converter={StaticResource LinkHasPreviewImageVisibility}}">
-                        <Grid.RowDefinitions>
-                          <RowDefinition Height="*" />
-                          <RowDefinition Height="Auto" />
-                        </Grid.RowDefinitions>
-
-                        <!-- Thumbnail Banner (Dynamic 16:9 filling vertical space) -->
-                        <Border Grid.Row="0" CornerRadius="5" ClipToBounds="True" Background="{DynamicResource PreviewImageBackgroundBrush}"
-                                Margin="0,0,0,5">
-                          <Image Source="{Binding Converter={StaticResource LinkPreviewImage}}"
-                                 Stretch="UniformToFill" HorizontalAlignment="Center" VerticalAlignment="Center"
-                                 RenderOptions.BitmapScalingMode="HighQuality" />
-                        </Border>
-
-                        <!-- Title, Description & Domain -->
-                        <StackPanel Grid.Row="1" VerticalAlignment="Bottom">
-                          <TextBlock Text="{Binding Converter={StaticResource LinkTitleOrPath}}"
-                                     FontFamily="Segoe UI Variable Text, Segoe UI, sans-serif"
-                                     FontSize="11" FontWeight="SemiBold"
-                                     Foreground="{DynamicResource CardTitleBrush}"
-                                     TextTrimming="CharacterEllipsis" />
-                          <TextBlock Text="{Binding Converter={StaticResource LinkDescription}}"
-                                     Visibility="{Binding Converter={StaticResource LinkHasDescriptionVisibility}}"
-                                     FontFamily="Segoe UI Variable Text, Segoe UI, sans-serif"
-                                     FontSize="10" Foreground="{DynamicResource PreviewLinkSecondaryTextBrush}"
-                                     TextWrapping="Wrap" MaxHeight="28" LineHeight="14" LineStackingStrategy="BlockLineHeight"
-                                     TextTrimming="CharacterEllipsis" Margin="0,2,0,0" />
-                          <StackPanel Orientation="Horizontal" Margin="0,3,0,0" VerticalAlignment="Center">
-                            <Image Source="{Binding Converter={StaticResource LinkFavicon}}"
-                                   Width="12" Height="12" Margin="0,0,4,0" VerticalAlignment="Center"
-                                   RenderOptions.BitmapScalingMode="HighQuality" />
-                            <TextBlock Text="{Binding Converter={StaticResource LinkDomain}}"
-                                       FontFamily="Segoe UI Variable Text, Segoe UI, sans-serif"
-                                       FontSize="10" Foreground="{DynamicResource PreviewLinkSecondaryTextBrush}"
-                                       Opacity="0.8" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
-                          </StackPanel>
-                        </StackPanel>
-                      </Grid>
-
-                      <!-- 5B: Fallback Favicon / Clean Link View -->
-                      <Grid Visibility="{Binding Converter={StaticResource LinkHasPreviewImageVisibility}, ConverterParameter=Invert}"
-                            VerticalAlignment="Center" HorizontalAlignment="Stretch">
-                        <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center" MaxWidth="195">
-                          <!-- Website Favicon or Fluent Web Glyphs -->
-                          <Border Width="46" Height="46" CornerRadius="10"
-                                  Background="{DynamicResource FaviconContainerBackgroundBrush}"
-                                  BorderBrush="{DynamicResource FaviconContainerBorderBrush}" BorderThickness="1"
-                                  HorizontalAlignment="Center" Margin="0,0,0,7">
-                            <Grid HorizontalAlignment="Center" VerticalAlignment="Center">
-                              <!-- Fallback Fluent Web Globe glyph -->
-                              <TextBlock Text="&#xE774;"
-                                         FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets"
-                                         FontSize="22" Foreground="{DynamicResource KindLinkBrush}"
-                                         HorizontalAlignment="Center" VerticalAlignment="Center" />
-                              <!-- Favicon Image from CDN/Cache -->
-                              <Image Source="{Binding Converter={StaticResource LinkFavicon}}"
-                                     Width="32" Height="32" HorizontalAlignment="Center" VerticalAlignment="Center"
-                                     RenderOptions.BitmapScalingMode="HighQuality" />
-                            </Grid>
-                          </Border>
-
-                          <!-- Clean Domain Name (e.g. "github.com") -->
-                          <TextBlock Text="{Binding Converter={StaticResource LinkDomain}}"
-                                     FontFamily="Segoe UI Variable Text, Segoe UI, sans-serif"
-                                     FontSize="13" FontWeight="SemiBold"
-                                     Foreground="{DynamicResource CardTitleBrush}"
-                                     TextAlignment="Center" HorizontalAlignment="Center"
-                                     TextTrimming="CharacterEllipsis" MaxWidth="185" />
-
-                          <!-- Clean Title or Path -->
-                          <TextBlock Text="{Binding Converter={StaticResource LinkTitleOrPath}}"
-                                     FontFamily="Segoe UI Variable Text, Segoe UI, sans-serif"
-                                     FontSize="11"
-                                     Foreground="{DynamicResource PreviewLinkSecondaryTextBrush}"
-                                     TextAlignment="Center" HorizontalAlignment="Center"
-                                     Margin="0,2,0,0" TextTrimming="CharacterEllipsis" MaxWidth="185" />
-
-                          <!-- Clean Display URL -->
-                          <TextBlock Text="{Binding Converter={StaticResource LinkDisplayUrl}}"
-                                     FontFamily="Segoe UI Variable Text, Segoe UI, sans-serif"
-                                     FontSize="10"
-                                     Foreground="{DynamicResource PreviewLinkSecondaryTextBrush}"
-                                     Opacity="0.8"
-                                     TextAlignment="Center" HorizontalAlignment="Center"
-                                     Margin="0,3,0,0" TextTrimming="CharacterEllipsis" MaxWidth="185" />
-                        </StackPanel>
-                      </Grid>
-                    </Grid>
-                  </Border>
-
-                  <!-- Case 6: Text / Other Preview (Wrapped text with color emoji support) -->
-                  <Border Visibility="{Binding Converter={StaticResource TextPreviewVisibility}}"
-                          Background="{DynamicResource PreviewTextBackgroundBrush}"
-                          BorderBrush="{DynamicResource PreviewTextBorderBrush}" BorderThickness="1"
-                          CornerRadius="6" Padding="8,6" HorizontalAlignment="Stretch"
-                          VerticalAlignment="Stretch">
-                    <TextBlock Text="{Binding Converter={StaticResource PreviewText}}"
-                               FontFamily="Segoe UI Variable Text, Segoe UI Emoji, Segoe UI, sans-serif"
-                               FontSize="12" Foreground="{DynamicResource PreviewTextForegroundBrush}" TextWrapping="Wrap"
-                               LineHeight="17" LineStackingStrategy="BlockLineHeight"
-                               MaxHeight="145" TextTrimming="CharacterEllipsis" />
-                  </Border>
-
-                  <!-- Case 7: Dedicated Audio Preview (Album Cover or Fluent Music Art + Song Title + Artist • Album + Duration • Size) -->
-                  <Border Visibility="{Binding Converter={StaticResource AudioPreviewVisibility}}"
-                          Background="{DynamicResource PreviewFileBackgroundBrush}"
-                          BorderBrush="{DynamicResource PreviewFileBorderBrush}" BorderThickness="1"
-                          CornerRadius="6" Padding="8,7" HorizontalAlignment="Stretch"
-                          VerticalAlignment="Stretch">
-                    <Grid HorizontalAlignment="Stretch" VerticalAlignment="Stretch">
-                      <Grid.RowDefinitions>
-                        <RowDefinition Height="Auto" />
-                        <RowDefinition Height="*" />
-                      </Grid.RowDefinitions>
-
-                      <!-- Top: Album Cover (or Stylized Fluent Audio Art) -->
-                      <Grid Grid.Row="0" HorizontalAlignment="Center" Margin="0,2,0,5">
-                        <!-- 7A: Real Album Cover Thumbnail -->
-                        <Border Visibility="{Binding Converter={StaticResource AudioHasCoverVisibility}}"
-                                Width="72" Height="72" CornerRadius="6" ClipToBounds="True"
-                                Background="{DynamicResource PreviewImageBackgroundBrush}"
-                                BorderBrush="{DynamicResource CardBorderBrush}" BorderThickness="1">
-                          <Image Source="{Binding Converter={StaticResource AudioCoverImage}}"
-                                 Stretch="UniformToFill" HorizontalAlignment="Center" VerticalAlignment="Center"
-                                 RenderOptions.BitmapScalingMode="HighQuality" />
-                        </Border>
-
-                        <!-- 7B: Stylized Fluent Music Artwork Fallback when no cover is embedded -->
-                        <Border Visibility="{Binding Converter={StaticResource AudioHasCoverVisibility}, ConverterParameter=Invert}"
-                                Width="56" Height="56" CornerRadius="28"
-                                Background="{Binding Converter={StaticResource KindBackgroundBrush}}"
-                                BorderBrush="{Binding Converter={StaticResource KindBrush}}" BorderThickness="1"
-                                HorizontalAlignment="Center" VerticalAlignment="Center">
-                          <TextBlock Text="&#xEC4F;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets"
-                                     FontSize="22" Foreground="{Binding Converter={StaticResource KindBrush}}"
-                                     HorizontalAlignment="Center" VerticalAlignment="Center" />
-                        </Border>
-                      </Grid>
-
-                      <!-- Bottom: Track Title, Artist • Album, and Duration • Size Pill -->
-                      <StackPanel Grid.Row="1" VerticalAlignment="Center" HorizontalAlignment="Center" MaxWidth="210">
-                        <!-- Track / Song Title -->
-                        <TextBlock Text="{Binding Converter={StaticResource AudioTrackTitle}}"
-                                   FontFamily="Segoe UI Variable Text, Segoe UI, sans-serif"
-                                   FontSize="11.5" FontWeight="SemiBold"
-                                   Foreground="{DynamicResource CardTitleBrush}"
-                                   TextAlignment="Center" HorizontalAlignment="Center"
-                                   TextTrimming="CharacterEllipsis" MaxWidth="200" />
-
-                        <!-- Artist • Album (if metadata present) -->
-                        <TextBlock Text="{Binding Converter={StaticResource AudioArtistAlbum}}"
-                                   Visibility="{Binding Converter={StaticResource AudioHasArtistOrAlbumVisibility}}"
-                                   FontFamily="Segoe UI Variable Text, Segoe UI, sans-serif"
-                                   FontSize="10"
-                                   Foreground="{DynamicResource PreviewFileSecondaryTextBrush}"
-                                   TextAlignment="Center" HorizontalAlignment="Center"
-                                   Margin="0,1,0,0" TextTrimming="CharacterEllipsis" MaxWidth="200" />
-
-                        <!-- Duration • File Size Chip/Pill -->
-                        <Border HorizontalAlignment="Center" Margin="0,3,0,0"
-                                Background="{DynamicResource SearchBoxBackgroundBrush}"
-                                BorderBrush="{DynamicResource SearchBoxBorderBrush}" BorderThickness="1"
-                                CornerRadius="9" Padding="7,2">
-                          <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                            <TextBlock Text="&#xEC4F;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets"
-                                       FontSize="9" Foreground="{Binding Converter={StaticResource KindBrush}}"
-                                       Margin="0,0,4,0" VerticalAlignment="Center" />
-                            <TextBlock Text="{Binding Converter={StaticResource AudioDurationAndSize}}"
-                                       FontFamily="Segoe UI Variable Text, Segoe UI, sans-serif"
-                                       FontSize="10" FontWeight="Medium"
-                                       Foreground="{DynamicResource PreviewFileSecondaryTextBrush}"
-                                       VerticalAlignment="Center" />
-                          </StackPanel>
-                        </Border>
-                      </StackPanel>
-                    </Grid>
-                  </Border>
-                </Grid>
+                <!-- Center: Card Body Preview (selected per ItemKind via CardTemplateSelector) -->
+                <ContentControl Content="{Binding}"
+                                ContentTemplateSelector="{StaticResource LargeCardBodySelector}"
+                                Focusable="False"
+                                HorizontalContentAlignment="Stretch"
+                                VerticalContentAlignment="Stretch" />
               </DockPanel>
             </DataTemplate>
           </ListBox.ItemTemplate>

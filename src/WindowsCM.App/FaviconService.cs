@@ -39,22 +39,10 @@ public static class FaviconService
             return null;
         }
 
-        // 1. Check in-memory cache
+        // 1. Check in-memory cache (zero I/O on the UI thread).
         if (MemoryCache.TryGet(domain, out var cached))
         {
             return cached;
-        }
-
-        // 2. Check local disk cache
-        var localPath = Path.Combine(FaviconDir, $"{SanitizeFileName(domain)}.png");
-        if (File.Exists(localPath))
-        {
-            var loaded = LoadFrozenBitmap(localPath);
-            if (loaded != null)
-            {
-                MemoryCache.Set(domain, loaded);
-                return loaded;
-            }
         }
 
         if (FailedUntil.TryGetValue(domain, out var retryAt) && retryAt > DateTime.UtcNow)
@@ -62,20 +50,68 @@ public static class FaviconService
             return null;
         }
 
-        // 3. Trigger asynchronous background download if not already in flight
+        // 2. Load from local disk cache or download asynchronously off the UI
+        // thread: cold disk reads after boot or long idle used to block card
+        // realization synchronously on the UI thread.
         if (ActiveDownloads.TryAdd(domain, 0))
         {
-            _ = Task.Run(() => DownloadFaviconAsync(domain, localPath));
+            var localPath = Path.Combine(FaviconDir, $"{SanitizeFileName(domain)}.png");
+            _ = Task.Run(() => LoadFromDiskOrDownloadAsync(domain, localPath));
         }
 
         return null;
     }
 
-    private static async Task DownloadFaviconAsync(string domain, string localPath)
+    // Loads already-cached disk favicons into memory on a background thread
+    // without triggering network downloads.
+    public static void PrewarmFromDisk(IEnumerable<string> urls)
+    {
+        var domains = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var url in urls)
+        {
+            var domain = LinkDisplayHelper.GetDomain(url);
+            if (!string.IsNullOrWhiteSpace(domain) && domain != "Link" && domain.Contains('.'))
+            {
+                domains.Add(domain);
+            }
+        }
+        foreach (var domain in domains)
+        {
+            if (MemoryCache.TryGet(domain, out _))
+            {
+                continue;
+            }
+            var localPath = Path.Combine(FaviconDir, $"{SanitizeFileName(domain)}.png");
+            if (File.Exists(localPath))
+            {
+                var loaded = LoadFrozenBitmap(localPath);
+                if (loaded != null)
+                {
+                    MemoryCache.Set(domain, loaded);
+                }
+            }
+        }
+    }
+
+    private static async Task LoadFromDiskOrDownloadAsync(string domain, string localPath)
     {
         var loadedOk = false;
         try
         {
+            // Try local disk cache first (off the UI thread).
+            if (File.Exists(localPath))
+            {
+                var diskBitmap = LoadFrozenBitmap(localPath);
+                if (diskBitmap != null)
+                {
+                    loadedOk = true;
+                    FailedUntil.TryRemove(domain, out _);
+                    MemoryCache.Set(domain, diskBitmap);
+                    NotifyFaviconUpdated(domain);
+                    return;
+                }
+            }
+
             var cdnUrl = $"https://www.google.com/s2/favicons?domain={Uri.EscapeDataString(domain)}&sz=64";
             using var response = await HttpClient.GetAsync(cdnUrl).ConfigureAwait(false);
             if (response.IsSuccessStatusCode)
@@ -89,22 +125,14 @@ public static class FaviconService
                     await File.WriteAllBytesAsync(tempPath, bytes).ConfigureAwait(false);
                     File.Move(tempPath, localPath, overwrite: true);
 
-                    // Load frozen image on dispatcher or thread
+                    // Load frozen image off the UI thread.
                     var bitmap = LoadFrozenBitmap(localPath);
                     if (bitmap != null)
                     {
                         loadedOk = true;
                         FailedUntil.TryRemove(domain, out _);
                         MemoryCache.Set(domain, bitmap);
-                        // Fire event on dispatcher if active
-                        if (System.Windows.Application.Current?.Dispatcher is { } dispatcher)
-                        {
-                            _ = dispatcher.BeginInvoke(new Action(() => FaviconUpdated?.Invoke(domain)));
-                        }
-                        else
-                        {
-                            FaviconUpdated?.Invoke(domain);
-                        }
+                        NotifyFaviconUpdated(domain);
                     }
                 }
             }
@@ -120,6 +148,18 @@ public static class FaviconService
                 FailedUntil[domain] = DateTime.UtcNow + RetryAfter;
             }
             ActiveDownloads.TryRemove(domain, out _);
+        }
+    }
+
+    private static void NotifyFaviconUpdated(string domain)
+    {
+        if (System.Windows.Application.Current?.Dispatcher is { } dispatcher)
+        {
+            _ = dispatcher.BeginInvoke(new Action(() => FaviconUpdated?.Invoke(domain)));
+        }
+        else
+        {
+            FaviconUpdated?.Invoke(domain);
         }
     }
 

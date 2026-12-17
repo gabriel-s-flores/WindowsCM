@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+using System.Collections.ObjectModel;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Windows;
@@ -11,6 +12,7 @@ using WindowsCM.Core.Actions;
 using WindowsCM.Core.Diagnostics;
 using WindowsCM.Core.History;
 using WindowsCM.Core.Popup;
+using WindowsCM.Core.Previews;
 using WindowsCM.Core.Settings;
 using WinForms = System.Windows.Forms;
 
@@ -25,6 +27,17 @@ namespace WindowsCM.App;
 // default only stops the window stealing focus on its own.
 public partial class PopupWindow : Window
 {
+    private static readonly System.Windows.Media.Brush PinsActiveBrush = FreezeBrush(0x00, 0x78, 0xD4);
+    private static readonly System.Windows.Media.Brush IncognitoFallbackBrush = FreezeBrush(0x7C, 0x3A, 0xED);
+    private static readonly System.Windows.Media.Brush IncognitoFallbackBorderBrush = FreezeBrush(0x93, 0x33, 0xEA);
+
+    private static SolidColorBrush FreezeBrush(byte r, byte g, byte b)
+    {
+        var brush = new SolidColorBrush(System.Windows.Media.Color.FromRgb(r, g, b));
+        brush.Freeze();
+        return brush;
+    }
+
     private readonly PopupViewModel _model;
     private readonly App _app;
     private bool _syncingSelection;
@@ -36,6 +49,14 @@ public partial class PopupWindow : Window
     private bool _isDialogOpen;
     private readonly SmoothWheelScroller _scroller;
     private int _opens;
+    private DialogOrientation? _appliedOrientation;
+    private ResourceDictionary? _appliedThemeDict;
+    private ObservableCollection<ClipboardItem> _boundItems = [];
+    private ScrollViewer? _cachedScrollViewer;
+    private long _lastRelativeTimeTick;
+    private bool _warmingUp;
+    private bool _warmedUp;
+    private (double Left, double Top, double Opacity)? _beforeWarmUp;
     // Card width + right margin (HorizontalCardItemStyle): a notch moves
     // one card.
     private const double HorizontalCardPitch = 260;
@@ -44,17 +65,19 @@ public partial class PopupWindow : Window
     private bool _isFreePlacement;
 
     public bool WasRecentlyHidden => Environment.TickCount64 - _lastHideTimestamp < 350;
+    internal bool IsWarmedUp => _warmedUp;
     private ColorScheme _currentScheme = ColorScheme.Dark;
     public ColorScheme CurrentScheme => _currentScheme;
     public bool IsLightTheme => _currentScheme == ColorScheme.Light;
 
 
-    public PopupWindow(PopupViewModel model, App app)
+    public PopupWindow(PopupViewModel model, App app, ColorScheme initialScheme = ColorScheme.Dark, ResourceDictionary? sharedThemeDict = null)
     {
         _model = model;
         _app = app;
         InitializeComponent();
-        ApplyTheme(ColorScheme.Dark);
+        ItemsList.ItemsSource = _boundItems;
+        ApplyTheme(initialScheme, sharedThemeDict);
         SourceInitialized += (_, _) =>
             HwndSource.FromHwnd(new WindowInteropHelper(this).Handle)?.AddHook(WndProc);
         ItemsList.SelectionChanged += OnListSelectionChanged;
@@ -82,11 +105,16 @@ public partial class PopupWindow : Window
     internal int RefreshRealizedCards(Func<ClipboardItem, bool> affected) =>
         CardRefreshQueue.RefreshRealized(ItemsList, affected);
 
-    public void ApplyTheme(ColorScheme scheme)
+    public void ApplyTheme(ColorScheme scheme, ResourceDictionary? sharedDict = null)
     {
+        var themeDict = sharedDict ?? PopupThemeBrushes.CreateThemeDictionary(scheme, _app.Settings.ItemColors);
+        if (_currentScheme == scheme && ReferenceEquals(_appliedThemeDict, themeDict) && Resources.MergedDictionaries.Count == 1)
+        {
+            return;
+        }
         _currentScheme = scheme;
         _isLightTheme = scheme == ColorScheme.Light;
-        var themeDict = PopupThemeBrushes.CreateThemeDictionary(scheme, _app.Settings.ItemColors);
+        _appliedThemeDict = themeDict;
         Resources.MergedDictionaries.Clear();
         Resources.MergedDictionaries.Add(themeDict);
         UpdateToggleButtons();
@@ -101,12 +129,17 @@ public partial class PopupWindow : Window
         var activity = UiActivity.Shared;
         using var stage = activity.Enter("large.show");
         var timeline = new PhaseTimeline();
+        EndWarmUp();
         _isActivating = false;
         _lastShowTimestamp = Environment.TickCount64;
+        var orientationChanged = false;
         using (timeline.Measure("orientation", activity))
         {
-            SizeToContent = SizeToContent.Manual;
-            ApplyLayoutOrientation(_app.Settings.Dialog.Orientation);
+            if (SizeToContent != SizeToContent.Manual)
+            {
+                SizeToContent = SizeToContent.Manual;
+            }
+            orientationChanged = ApplyLayoutOrientation(_app.Settings.Dialog.Orientation);
         }
         using (timeline.Measure("model", activity))
         {
@@ -116,14 +149,14 @@ public partial class PopupWindow : Window
             }
             _model.Show(incognito);
         }
+        var itemsChanged = false;
         using (timeline.Measure("view", activity))
         {
-            SearchBox.Text = _model.SearchText;
-            RefreshView();
-        }
-        using (timeline.Measure("link-previews", activity))
-        {
-            _app.EnsureLinkPreviewsForRecentItems();
+            if (SearchBox.Text != _model.SearchText)
+            {
+                SearchBox.Text = _model.SearchText;
+            }
+            itemsChanged = RefreshViewCore();
         }
         using (timeline.Measure("place", activity))
         {
@@ -132,12 +165,18 @@ public partial class PopupWindow : Window
         }
         using (timeline.Measure("layout", activity))
         {
-            UpdateLayout();
+            if (!_warmedUp || orientationChanged || itemsChanged || !IsRecentAtStart())
+            {
+                UpdateLayout();
+            }
         }
         using (timeline.Measure("show", activity))
         {
             // A QR opened last time may have stepped the strip down a band.
-            Topmost = true;
+            if (!Topmost)
+            {
+                Topmost = true;
+            }
             Show();
         }
         using (timeline.Measure("focus", activity))
@@ -147,7 +186,153 @@ public partial class PopupWindow : Window
             Activate();
             ItemsList.Focus();
         }
-        _app.ReportPopupOpen("large", ++_opens, timeline, warmedUp: false);
+        // Background work deferred until after the window is visible and focused:
+        // link preview checks and stale relative-time labels never delay opening.
+        var nowTick = Environment.TickCount64;
+        var staleTimes = !itemsChanged && _lastRelativeTimeTick != 0 && nowTick - _lastRelativeTimeTick >= 60_000;
+        _lastRelativeTimeTick = nowTick;
+        Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Background, () =>
+        {
+            if (IsVisible && staleTimes)
+            {
+                CardRefreshQueue.RefreshRealized(ItemsList, _ => true);
+            }
+            _app.EnsureLinkPreviewsForRecentItems();
+        });
+        _app.ReportPopupOpen("large", ++_opens, timeline, _warmedUp);
+    }
+
+    // Idle startup warm-up: creates the HWND, DWM layered surface, per-kind
+    // card templates and realizes the user's current top cards off-screen and
+    // fully transparent so the very first open (even hours after boot) takes
+    // single-digit milliseconds instead of 3-6 seconds.
+    internal async Task WarmUpAsync()
+    {
+        if (_warmedUp || _warmingUp || IsVisible)
+        {
+            return;
+        }
+        _warmingUp = true;
+        try
+        {
+            using (UiActivity.Shared.Enter("large.warm-up"))
+            {
+                _beforeWarmUp = (Left, Top, Opacity);
+                Opacity = 0;
+                Left = -32000;
+                Top = -32000;
+                SizeToContent = SizeToContent.Manual;
+                var orientation = _app.Settings.Dialog.Orientation;
+                var (warmWidth, warmHeight) = WarmUpSize(orientation);
+                Width = warmWidth;
+                Height = warmHeight;
+                ApplyLayoutOrientation(orientation);
+                ItemsList.ItemsSource = CompactPopupWindow.WarmUpSamples();
+                Show();
+                UpdateLayout();
+                FocusManager.SetFocusedElement(this, ItemsList);
+            }
+            await Dispatcher.InvokeAsync(() => { }, System.Windows.Threading.DispatcherPriority.ContextIdle);
+            if (_warmingUp)
+            {
+                // Pre-realize the user's real top cards while still hidden off-screen
+                // so the very first open has zero container creation cost.
+                using (UiActivity.Shared.Enter("large.warm-up.real"))
+                {
+                    SyncItemsFromHistory(_model.VisibleItems);
+                    ApplyScrollbarPosition();
+                    ResetScrollToInitial();
+                    UpdateLayout();
+                }
+                await Dispatcher.InvokeAsync(() => { }, System.Windows.Threading.DispatcherPriority.ApplicationIdle);
+            }
+        }
+        finally
+        {
+            if (_warmingUp)
+            {
+                base.Hide();
+                RestoreAfterWarmUp();
+            }
+            _warmingUp = false;
+            _warmedUp = true;
+            _lastRelativeTimeTick = Environment.TickCount64;
+        }
+    }
+
+    internal void SyncHiddenFromStore(IReadOnlyList<ClipboardItem> orderedPersistent)
+    {
+        if (IsVisible || _warmingUp || !_warmedUp || _app.IsIncognito || !string.IsNullOrEmpty(_model.SearchText)
+            || _model.PinsOnly || _model.TypeFilter.HasValue || !string.IsNullOrEmpty(_model.TagFilter))
+        {
+            return;
+        }
+        SyncItemsFromHistory(orderedPersistent);
+    }
+
+    private void SyncItemsFromHistory(IReadOnlyList<ClipboardItem> ordered)
+    {
+        var orderedForPopup = ItemOrderingPolicy.OrderItems(ordered, IsRecentAtStart());
+        ObservableListSync.Sync(ItemsList, ref _boundItems, orderedForPopup);
+    }
+
+    private void EndWarmUp()
+    {
+        if (!_warmingUp)
+        {
+            return;
+        }
+        _warmingUp = false;
+        RestoreAfterWarmUp();
+    }
+
+    private void RestoreAfterWarmUp()
+    {
+        if (_beforeWarmUp is { } before)
+        {
+            Left = before.Left;
+            Top = before.Top;
+            Opacity = before.Opacity;
+            _beforeWarmUp = null;
+        }
+    }
+
+    private (double Width, double Height) WarmUpSize(DialogOrientation orientation)
+    {
+        try
+        {
+            var handle = new WindowInteropHelper(this).EnsureHandle();
+            var transform = HwndSource.FromHwnd(handle)?.CompositionTarget?.TransformFromDevice
+                ?? PresentationSource.FromVisual(this)?.CompositionTarget?.TransformFromDevice
+                ?? Matrix.Identity;
+            var screen = WinForms.Screen.PrimaryScreen;
+            if (screen is not null)
+            {
+                var area = DisplayMonitors.ToDips(screen.WorkingArea, transform);
+                var dialog = _app.Settings.Dialog;
+                if (dialog.LargePlacement == LargePlacementMode.Free)
+                {
+                    var (_, _, w, h) = PopupPlacement.PlaceFree(
+                        dialog.FreeBoundsFor(orientation), [area], area, orientation);
+                    return (w, h);
+                }
+                var (_, _, width, height) = PopupPlacement.PlaceLargePopup(
+                    orientation, dialog.LargeHorizontalPosition, dialog.LargeVerticalPosition, area);
+                return (width, height);
+            }
+        }
+        catch
+        {
+        }
+        return orientation == DialogOrientation.Horizontal ? (1200, 348) : (420, 680);
+    }
+
+    private bool IsRecentAtStart()
+    {
+        var orientation = _app.Settings.Dialog.Orientation;
+        return orientation == DialogOrientation.Vertical
+            ? _app.Settings.Dialog.LargeVerticalOrder == VerticalItemOrder.RecentOnTop
+            : _app.Settings.Dialog.LargeHorizontalOrder == HorizontalItemOrder.RecentOnLeft;
     }
 
     // Modeless windows opened from the strip (QR, mobile transfer) land in
@@ -156,8 +341,15 @@ public partial class PopupWindow : Window
     // shows in front; ShowAtCursor puts it back on top at the next open.
     public void LeaveTopmostBand() => Topmost = false;
 
-    public void ApplyLayoutOrientation(DialogOrientation orientation)
+    public bool ApplyLayoutOrientation(DialogOrientation orientation)
     {
+        if (_appliedOrientation == orientation)
+        {
+            return false;
+        }
+        _appliedOrientation = orientation;
+        _cachedScrollViewer = null;
+
         if (orientation == DialogOrientation.Vertical)
         {
             if (TryFindResource("VerticalItemsPanelTemplate") is ItemsPanelTemplate vPanel)
@@ -234,6 +426,7 @@ public partial class PopupWindow : Window
                 }
             }
         }
+        return true;
     }
 
     public new void Hide()
@@ -249,6 +442,7 @@ public partial class PopupWindow : Window
             }
         }
         _isActivating = false;
+        EndWarmUp();
         _lastHideTimestamp = Environment.TickCount64;
         ResetScrollToInitial();
         base.Hide();
@@ -301,18 +495,16 @@ public partial class PopupWindow : Window
     public void ResetScrollToInitial()
     {
         _scroller.Stop();
-        var scrollViewer = FindVisualChild<ScrollViewer>(ItemsList);
+        var scrollViewer = _cachedScrollViewer ??= FindVisualChild<ScrollViewer>(ItemsList);
         if (scrollViewer != null)
         {
             var orientation = _app.Settings.Dialog.Orientation;
-            var recentAtStart = orientation == DialogOrientation.Vertical
-                ? _app.Settings.Dialog.LargeVerticalOrder == VerticalItemOrder.RecentOnTop
-                : _app.Settings.Dialog.LargeHorizontalOrder == HorizontalItemOrder.RecentOnLeft;
+            var recentAtStart = IsRecentAtStart();
 
             if (recentAtStart)
             {
-                scrollViewer.ScrollToHorizontalOffset(0);
-                scrollViewer.ScrollToVerticalOffset(0);
+                if (scrollViewer.HorizontalOffset != 0) scrollViewer.ScrollToHorizontalOffset(0);
+                if (scrollViewer.VerticalOffset != 0) scrollViewer.ScrollToVerticalOffset(0);
             }
             else if (orientation == DialogOrientation.Horizontal)
             {
@@ -327,22 +519,20 @@ public partial class PopupWindow : Window
 
     public void ApplyScrollbarPosition()
     {
+        var root = (DependencyObject?)_cachedScrollViewer ?? ItemsList;
         ScrollbarPositionHelper.ApplyPositions(
-            ItemsList,
+            root,
             _app.Settings.Dialog.VerticalScrollbarPosition,
             _app.Settings.Dialog.HorizontalScrollbarPosition);
     }
 
-    public void RefreshView()
-    {
-        var orientation = _app.Settings.Dialog.Orientation;
-        var recentAtStart = orientation == DialogOrientation.Vertical
-            ? _app.Settings.Dialog.LargeVerticalOrder == VerticalItemOrder.RecentOnTop
-            : _app.Settings.Dialog.LargeHorizontalOrder == HorizontalItemOrder.RecentOnLeft;
-        _model.SetItemOrdering(recentAtStart);
+    public void RefreshView() => RefreshViewCore();
 
-        ItemsList.ItemsSource = null;
-        ItemsList.ItemsSource = _model.VisibleItems;
+    private bool RefreshViewCore()
+    {
+        _model.SetItemOrdering(IsRecentAtStart());
+
+        var changed = ObservableListSync.Sync(ItemsList, ref _boundItems, _model.VisibleItems);
 
         if (_model.IsViewingIncognito && _model.VisibleItems.Count == 0)
         {
@@ -358,13 +548,14 @@ public partial class PopupWindow : Window
         SyncSelectionFromModel();
         UpdateToggleButtons();
         ApplyScrollbarPosition();
+        return changed;
     }
 
     private void UpdateToggleButtons()
     {
         if (_model.PinsOnly)
         {
-            PinsButton.Background = new SolidColorBrush(System.Windows.Media.Color.FromRgb(0x00, 0x78, 0xD4));
+            PinsButton.Background = PinsActiveBrush;
             PinsButton.Foreground = System.Windows.Media.Brushes.White;
         }
         else
@@ -378,10 +569,10 @@ public partial class PopupWindow : Window
         if (isIncognito)
         {
             IncognitoButton.Background = TryFindResource("IncognitoActiveButtonBrush") as System.Windows.Media.Brush
-                ?? new SolidColorBrush(System.Windows.Media.Color.FromRgb(0x7C, 0x3A, 0xED));
+                ?? IncognitoFallbackBrush;
             IncognitoButton.Foreground = System.Windows.Media.Brushes.White;
             IncognitoButton.BorderBrush = TryFindResource("IncognitoActiveButtonBorderBrush") as System.Windows.Media.Brush
-                ?? new SolidColorBrush(System.Windows.Media.Color.FromRgb(0x93, 0x33, 0xEA));
+                ?? IncognitoFallbackBorderBrush;
             IncognitoButton.ToolTip = s.PopupIncognitoTooltipActive;
 
             if (IncognitoBanner != null) IncognitoBanner.Visibility = Visibility.Visible;
@@ -1393,6 +1584,7 @@ public partial class PopupWindow : Window
     {
         UpdateToggleButtons();
         RefreshView();
+        CardRefreshQueue.RefreshRealized(ItemsList, _ => true);
     }
 
     [DllImport("user32.dll")]
