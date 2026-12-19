@@ -12,10 +12,15 @@ public sealed class CodeSyntaxTokenizerTests
     [InlineData("echo ${value##prefix}")]
     public async Task Tokenize_InlineHash_CompletesWithoutBlockingCardRendering(string code)
     {
-        // Card realization calls this synchronously while scrolling. A worker
-        // and deadline let the test report an infinite loop instead of hanging.
-        var tokens = await Task.Run(() => CodeSyntaxTokenizer.Tokenize(code))
-            .WaitAsync(TimeSpan.FromSeconds(2));
+        // Card realization calls this synchronously while scrolling. A dedicated
+        // thread and deadline let the test report an infinite loop instead of
+        // hanging, without racing parallel tests for ThreadPool workers.
+        var tokens = await Task.Factory.StartNew(
+                () => CodeSyntaxTokenizer.Tokenize(code),
+                CancellationToken.None,
+                TaskCreationOptions.LongRunning,
+                TaskScheduler.Default)
+            .WaitAsync(TimeSpan.FromSeconds(5));
 
         Assert.Equal(code, string.Concat(tokens.Select(token => token.Text)));
         Assert.DoesNotContain(tokens, token => token.Kind == CodeSyntaxTokenKind.Comment);

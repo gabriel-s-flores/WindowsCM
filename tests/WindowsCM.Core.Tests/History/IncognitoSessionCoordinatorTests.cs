@@ -213,17 +213,23 @@ public sealed class IncognitoSessionCoordinatorTests : IDisposable
         }
     }
 
+    private static Task<T> RunDedicated<T>(Func<T> work) =>
+        Task.Factory.StartNew(work, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+
+    private static Task RunDedicated(Action work) =>
+        Task.Factory.StartNew(work, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+
     [Fact]
     public async Task SlowImageWrite_DoesNotHoldUpHistoryQueries()
     {
         var images = new BlockingImages(_imagesDir);
         using var coordinator = new IncognitoSessionCoordinator(_persistentStore, images);
-        var write = Task.Run(() => coordinator.SaveIfAbsent("a.png", [1]));
+        var write = RunDedicated(() => coordinator.SaveIfAbsent("a.png", [1]));
         Assert.True(images.Writing.Wait(TimeSpan.FromSeconds(5)));
 
         // The popup's query answers while the write is still in progress.
-        var query = Task.Run(() => coordinator.Search(""));
-        var finished = await Task.WhenAny(query, Task.Delay(TimeSpan.FromSeconds(2)));
+        var query = RunDedicated(() => coordinator.Search(""));
+        var finished = await Task.WhenAny(query, Task.Delay(TimeSpan.FromSeconds(5)));
 
         images.Release.Set();
         await write;
@@ -235,10 +241,10 @@ public sealed class IncognitoSessionCoordinatorTests : IDisposable
     {
         var images = new BlockingImages(_imagesDir);
         using var coordinator = new IncognitoSessionCoordinator(_persistentStore, images);
-        var write = Task.Run(() => coordinator.SaveIfAbsent("a.png", [1]));
+        var write = RunDedicated(() => coordinator.SaveIfAbsent("a.png", [1]));
         Assert.True(images.Writing.Wait(TimeSpan.FromSeconds(5)));
 
-        var toggle = Task.Run(() => coordinator.SetIncognito(true));
+        var toggle = RunDedicated(() => coordinator.SetIncognito(true));
         await Task.Delay(200);
         Assert.False(toggle.IsCompleted);
 
@@ -274,13 +280,15 @@ public sealed class IncognitoSessionCoordinatorTests : IDisposable
             }
         }
 
+        // Dedicated threads keep these tight loops from starving the shared
+        // ThreadPool while xUnit runs other test classes in parallel.
         var workers = new[]
         {
-            Task.Run(() => Hammer(i => _coordinator.AddOrUpdate(
+            RunDedicated(() => Hammer(i => _coordinator.AddOrUpdate(
                 new ClipboardItem(ItemKind.Text, $"item {i % 50}", false, null, DateTime.UtcNow, null, null)))),
-            Task.Run(() => Hammer(_ => _coordinator.Search(""))),
-            Task.Run(() => Hammer(_ => _coordinator.GetLatest())),
-            Task.Run(() => Hammer(i => _coordinator.SetIncognito(i % 2 == 0))),
+            RunDedicated(() => Hammer(_ => _coordinator.Search(""))),
+            RunDedicated(() => Hammer(_ => _coordinator.GetLatest())),
+            RunDedicated(() => Hammer(i => _coordinator.SetIncognito(i % 2 == 0))),
         };
         await Task.WhenAll(workers);
 

@@ -344,7 +344,7 @@ public sealed class CaptureServiceTests : IDisposable
         Assert.NotNull(saved);
         var errors = new System.Collections.Concurrent.ConcurrentQueue<Exception>();
 
-        var capturing = Task.Run(() =>
+        var capturing = Task.Factory.StartNew(() =>
         {
             for (var i = 0; i < 300; i++)
             {
@@ -357,8 +357,8 @@ public sealed class CaptureServiceTests : IDisposable
                     errors.Enqueue(ex);
                 }
             }
-        });
-        var copying = Task.Run(() =>
+        }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+        var copying = Task.Factory.StartNew(() =>
         {
             for (var i = 0; i < 300; i++)
             {
@@ -371,7 +371,7 @@ public sealed class CaptureServiceTests : IDisposable
                     errors.Enqueue(ex);
                 }
             }
-        });
+        }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
         await Task.WhenAll(capturing, copying);
 
         Assert.Empty(errors);
